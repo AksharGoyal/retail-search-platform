@@ -1,3 +1,6 @@
+import pytest
+
+
 def test_list_products_returns_full_catalog(client):
     response = client.get("/products")
 
@@ -43,3 +46,29 @@ def test_api_reflects_database_changes(client, db):
     db.execute("UPDATE products SET stock = 7 WHERE id = 'P001'")
 
     assert client.get("/products/P001").json()["stock"] == 7
+
+
+def test_patch_updates_price_and_keeps_stock(client):
+    response = client.patch("/products/P001", json={"price": 89.5})
+
+    assert response.status_code == 200
+    assert response.json()["price"] == 89.5
+    assert response.json()["stock"] == 42
+    assert client.get("/products/P001").json()["price"] == 89.5
+
+
+def test_patch_missing_product_returns_404(client):
+    response = client.patch("/products/NOPE", json={"stock": 1})
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{}, {"price": -1}, {"price": 0}, {"stock": -1}, {"name": "Renamed"}],
+)
+def test_patch_rejects_invalid_body(client, body):
+    response = client.patch("/products/P001", json=body)
+
+    assert response.status_code == 422
+    assert client.get("/products/P001").json()["price"] == 119.99

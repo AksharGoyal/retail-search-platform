@@ -1,6 +1,8 @@
 # Values come from the shell or a local .env file; the defaults are for local development only.
 x-app-env: &app-env
   DATABASE_URL: postgresql://${POSTGRES_USER:-retail}:${POSTGRES_PASSWORD:-retail}@db:5432/${POSTGRES_DB:-retail}
+  REDIS_URL: redis://redis:6379/0
+  CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-300}
 
 services:
   db:
@@ -20,6 +22,16 @@ services:
       timeout: 3s
       retries: 10
 
+  redis:
+    image: redis:8-alpine
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   loader:
     image: retail-search-platform
     build: .
@@ -27,6 +39,8 @@ services:
     environment: *app-env
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   api:
@@ -38,6 +52,8 @@ services:
     depends_on:
       loader:
         condition: service_completed_successfully
+      redis:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/products')"]
       interval: 10s

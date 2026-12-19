@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, PostgresDsn, model_validator
+from pydantic import Field, PostgresDsn, RedisDsn, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -17,6 +17,11 @@ class Settings(BaseSettings):
     db_pool_max_size: int = Field(default=5, ge=1)
     db_pool_timeout_seconds: float = Field(default=10.0, gt=0)
     catalog_csv: Path = ROOT / "data" / "products.csv"
+
+    # Unset disables caching: every read goes to Postgres.
+    redis_url: RedisDsn | None = None
+    cache_ttl_seconds: int = Field(default=300, gt=0)
+    redis_timeout_seconds: float = Field(default=0.2, gt=0)
 
     @model_validator(mode="after")
     def check_pool_sizes(self) -> "Settings":
