@@ -89,8 +89,8 @@ def main() -> None:
     http_cmd = sub.add_parser("http")
     http_cmd.add_argument("--url", default="http://localhost:8000")
     http_cmd.add_argument("--label", default="http")
-    sub.add_parser("component")
-    for cmd in (http_cmd, sub.choices["component"]):
+    component_cmd = sub.add_parser("component")
+    for cmd in (http_cmd, component_cmd):
         cmd.add_argument("--requests", type=int, default=2000)
         cmd.add_argument("--warmup", type=int, default=200)
     args = parser.parse_args()

@@ -27,11 +27,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="Retail Search Platform", lifespan=lifespan)
 
 
-def get_pool(request: Request) -> ConnectionPool:
+# async because they do no I/O: FastAPI runs sync dependencies in a thread pool, which costs ~0.2 ms each.
+async def get_pool(request: Request) -> ConnectionPool:
     return request.app.state.pool
 
 
-def get_cache(request: Request) -> ProductCache:
+async def get_cache(request: Request) -> ProductCache:
     return request.app.state.cache
 
 
@@ -50,12 +51,12 @@ def list_products(pool: Pool) -> list[Product]:
     return repository.get_all_products(pool)
 
 
-@app.get("/products/{product_id}", responses=NOT_FOUND)
-def read_product(product_id: str, pool: Pool, cache: Cache, response: Response) -> Product:
-    cached = cache.get(product_id)
+@app.get("/products/{product_id}", response_model=Product, responses=NOT_FOUND)
+def read_product(product_id: str, pool: Pool, cache: Cache, response: Response) -> Product | Response:
+    cached = cache.get_json(product_id)
     if cached is not None:
-        response.headers["X-Cache"] = "HIT"
-        return cached
+        # Already valid JSON written by cache.set: skip parsing, validating and re-serializing.
+        return Response(content=cached, media_type="application/json", headers={"X-Cache": "HIT"})
 
     product = repository.get_product(pool, product_id)
     if product is None:

@@ -10,8 +10,12 @@ from app.models import Product
 logger = logging.getLogger(__name__)
 
 
+# Bump the version whenever Product's JSON shape changes: hits are served as stored, unvalidated.
+KEY_VERSION = "v1"
+
+
 def product_key(product_id: str) -> str:
-    return f"product:{product_id}"
+    return f"product:{KEY_VERSION}:{product_id}"
 
 
 class ProductCache:
@@ -25,7 +29,8 @@ class ProductCache:
     def enabled(self) -> bool:
         return self.client is not None
 
-    def get(self, product_id: str) -> Product | None:
+    def get_json(self, product_id: str) -> bytes | None:
+        """The cached product exactly as stored: ready-to-send JSON bytes."""
         if self.client is None:
             return None
         try:
@@ -33,6 +38,10 @@ class ProductCache:
         except RedisError as e:
             logger.warning("cache get failed for %s: %s", product_id, e)
             return None
+        return raw if isinstance(raw, bytes) else None
+
+    def get(self, product_id: str) -> Product | None:
+        raw = self.get_json(product_id)
         if raw is None:
             return None
         try:

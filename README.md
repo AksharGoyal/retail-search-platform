@@ -108,17 +108,41 @@ curl -X PATCH localhost:8000/products/P001 -H 'Content-Type: application/json' -
 
 ## Performance
 
-`GET /products/{id}`, 2,000 sequential requests over one keep-alive connection, after 200 warm-up requests. Measured on a MacBook (Apple Silicon) with Postgres and Redis in local Docker containers, 15 products, averaged over two runs:
+`GET /products/{id}`, 5,000 sequential requests over one keep-alive connection, after 500 warm-up requests. Measured on a MacBook (Apple Silicon) with Postgres and Redis in local Docker containers, 15 products. Each figure is the median of 4 runs, with cache-on and cache-off runs alternating to reduce noise.
+
+### Where the time went
+
+The first measurement showed the cache made **no measurable difference** end to end: p50 was 1.45 ms without it and 1.42 ms with it. The lookup itself is fast (Postgres p50 0.42 ms, Redis p50 0.15 ms, measured in-process), so most of each request was spent elsewhere. A bare FastAPI endpoint showed where:
+
+| Minimal endpoint, no database | p50 |
+|---|---|
+| `async def` | 0.16 ms |
+| plain `def` | 0.39 ms |
+
+FastAPI runs every plain `def` route **and dependency** in a thread pool, and each hand-off cost about 0.23 ms. This API had three per request: the route plus two dependencies.
+
+### Optimizations, measured one at a time (cache on, Redis hit)
+
+| Step | p50 | p95 | p99 |
+|---|---|---|---|
+| Starting point | 1.42 ms | 2.56 ms | 4.19 ms |
+| Serve cached JSON bytes directly (skip parse, validate, re-serialize) | 1.35 ms | 2.32 ms | 3.86 ms |
+| `uvicorn[standard]` (uvloop event loop, httptools parser) | 1.08 ms | 1.72 ms | 3.29 ms |
+| `async def` dependencies, removing two thread-pool hand-offs | **0.70 ms** | **1.49 ms** | **2.34 ms** |
+| **Total change** | **−50%** | **−42%** | **−44%** |
+
+### Cache on vs off, after the optimizations
 
 | | p50 | p95 | p99 |
 |---|---|---|---|
-| Cache off (Postgres) | 2.01 ms | 3.51 ms | 4.68 ms |
-| Cache on (Redis hit) | 1.45 ms | 2.01 ms | 3.19 ms |
-| **Change** | **−28%** | **−43%** | **−32%** |
+| Cache off (Postgres) | 0.80 ms | 1.57 ms | 2.62 ms |
+| Cache on (Redis hit) | 0.70 ms | 1.49 ms | 2.34 ms |
 
-The lookup alone, in-process without HTTP: Postgres p50 0.42 ms, Redis p50 0.15 ms, about **2.9× faster**.
+**What the numbers mean:** framework overhead, not data access, was the bottleneck. Removing it cut latency in half and made the cache's effect visible (−12% at p50). The cache would matter more in production, where the database is on another machine, under real load, and running heavier queries than a primary-key lookup on 15 rows.
 
-**What the numbers mean:** most of each request is HTTP handling and JSON serialization in FastAPI, not the data lookup. That caps the end-to-end gain at about a third, even though Redis is about 3× faster than Postgres. The cache matters more in production, where the database is on another machine, handles real query load, and runs heavier queries than a primary-key lookup on 15 rows.
+**Next step, not done yet:** making the route itself `async`, with async Postgres and Redis clients, would remove the last thread-pool hand-off, about 0.2 ms by the measurement above. It would also stop concurrent requests from being limited by the thread pool's size. That's a larger change, deferred until a load test shows it's needed.
+
+**What this doesn't measure:** concurrent users, throughput (requests per second), or network distance between services.
 
 Reproduce:
 
@@ -171,6 +195,8 @@ Routes only call `repository.py`. When storage moved from a JSON file to Postgre
 **Startup order with healthchecks.** Compose waits for Postgres to report healthy, runs the loader, and starts the API only if the load succeeds. Without this, the API could start before the database is ready.
 
 **Reject unknown fields (`extra="forbid"`).** A typo like `prcie` in the CSV header fails loudly instead of being silently dropped. The cost: adding a field needs a schema change first.
+
+**Cache hits are served as stored JSON, without validation.** That skips three steps on every hit. The risk: if `Product`'s fields change, old cache entries would be returned in the old shape. Bumping the version in the cache key (`product:v1:…`) on any schema change makes old entries unreachable, and the TTL clears them out.
 
 **Docker image installs dependencies before copying code.** Docker caches each layer, so changing code doesn't reinstall packages. The app runs as a non-root user. Image size: 338 MB on `python:3.13-slim`.
 
