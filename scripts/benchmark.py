@@ -40,6 +40,8 @@ def time_calls(fn: Callable[[str], object], requests: int, warmup: int) -> list[
 
 def bench_http(base_url: str, requests: int, warmup: int, label: str) -> None:
     url = urlparse(base_url)
+    if url.hostname is None:
+        raise SystemExit(f"invalid --url: {base_url}")
     conn = http.client.HTTPConnection(url.hostname, url.port or 80)
     cache_status: Counter[str] = Counter()
 
@@ -70,7 +72,10 @@ def bench_component(requests: int, warmup: int) -> None:
     pool.open(wait=True)
     cache = create_cache(settings)
     for pid in PRODUCT_IDS:
-        cache.set(repository.get_product(pool, pid))
+        product = repository.get_product(pool, pid)
+        if product is None:
+            raise SystemExit(f"{pid} not in database: run the loader first")
+        cache.set(product)
 
     summarize("postgres lookup", time_calls(lambda pid: repository.get_product(pool, pid), requests, warmup))
     summarize("redis lookup", time_calls(cache.get, requests, warmup))

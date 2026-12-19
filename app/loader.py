@@ -2,6 +2,7 @@ import argparse
 import csv
 from collections import Counter
 from pathlib import Path
+from typing import LiteralString, cast
 
 import psycopg
 from pydantic import ValidationError
@@ -52,7 +53,9 @@ def read_products(path: Path) -> list[Product]:
 
 
 def apply_schema(conn: psycopg.Connection) -> None:
-    conn.execute(SCHEMA_PATH.read_text(encoding="utf-8"))
+    # psycopg only accepts literal SQL, to block injection. This file ships with the code, so it's trusted.
+    schema = cast(LiteralString, SCHEMA_PATH.read_text(encoding="utf-8"))
+    conn.execute(schema)
 
 
 def upsert_products(conn: psycopg.Connection, products: list[Product]) -> int:
