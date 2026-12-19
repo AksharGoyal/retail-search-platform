@@ -1,0 +1,16 @@
+id,name,description,category,brand,price,stock
+P001,TrailRunner 5 Running Shoes,Lightweight trail running shoes with a grippy rubber outsole and cushioned midsole for muddy or rocky paths.,Footwear,Northpeak,119.99,42
+P002,Everyday Canvas Sneakers,Casual low-top sneakers in breathable cotton canvas. Easy to pair with jeans or shorts.,Footwear,Solemate,49.5,120
+P003,Summit Waterproof Hiking Boots,Ankle-high leather boots with a sealed waterproof lining and firm support for long mountain hikes.,Footwear,Northpeak,179.0,18
+P004,StormShield Rain Jacket,Packable hooded shell that keeps wind and heavy rain out. Folds into its own pocket.,Clothing,Northpeak,89.99,35
+P005,Alpine Down Winter Coat,Insulated knee-length coat filled with responsibly sourced down for freezing temperatures and snow.,Clothing,Frostline,249.0,0
+P006,Classic Cotton T-Shirt,Soft crew-neck tee made from organic cotton. Regular fit that holds its shape after washing.,Clothing,Plainwell,19.99,300
+P007,QuietWave Wireless Headphones,Over-ear Bluetooth headphones with active noise cancelling and up to 30 hours of battery life.,Electronics,Auralux,199.99,27
+P008,PocketBeat Earbuds,Compact true wireless earbuds with a sweat-resistant design for gym workouts and commuting.,Electronics,Auralux,59.99,85
+P009,VoltGo 20000 Power Bank,High-capacity portable charger with two USB-C ports to keep phones and tablets running while travelling.,Electronics,Voltgo,44.95,64
+P010,BrewMaster Drip Coffee Maker,Programmable 12-cup coffee machine with a reusable filter and a keep-warm plate.,Kitchen,Hearthside,79.0,22
+P011,Cast Iron Skillet 10 inch,"Pre-seasoned heavy frying pan for searing, baking and campfire cooking. Works on every stovetop.",Kitchen,Hearthside,34.99,51
+P012,Insulated Steel Water Bottle,Double-walled 750 ml bottle that keeps drinks cold for 24 hours or hot for 12. Leakproof lid.,Outdoors,Hydrova,27.5,140
+P013,Basecamp 2-Person Tent,Three-season backpacking tent with a waterproof rainfly. Sets up in minutes and weighs just 2 kg.,Outdoors,Northpeak,159.0,9
+P014,Commuter Laptop Backpack,Water-resistant 22 litre bag with a padded sleeve for laptops up to 16 inches and a hidden pocket.,Bags,Carrywell,74.99,47
+P015,FlexFlow Yoga Mat,"Non-slip 6 mm exercise mat with extra cushioning for yoga, stretching and floor workouts.",Fitness,Zenmove,32.0,73

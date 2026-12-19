@@ -1,0 +1,78 @@
+import argparse
+import csv
+from collections import Counter
+from pathlib import Path
+
+import psycopg
+from pydantic import ValidationError
+
+from app.config import ROOT, get_settings
+from app.models import Product
+
+# Part of the code, not configuration: the schema ships with this version of the app.
+SCHEMA_PATH = ROOT / "sql" / "schema.sql"
+
+UPSERT_SQL = """
+INSERT INTO products (id, name, description, category, brand, price, stock)
+VALUES (%(id)s, %(name)s, %(description)s, %(category)s, %(brand)s, %(price)s, %(stock)s)
+ON CONFLICT (id) DO UPDATE SET
+    name = EXCLUDED.name,
+    description = EXCLUDED.description,
+    category = EXCLUDED.category,
+    brand = EXCLUDED.brand,
+    price = EXCLUDED.price,
+    stock = EXCLUDED.stock,
+    updated_at = now()
+"""
+
+
+def read_products(path: Path) -> list[Product]:
+    """Validate every CSV row; raise one error listing all bad rows."""
+    with path.open(newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    products: list[Product] = []
+    errors: list[str] = []
+    # Line 1 is the header, so data rows start at line 2.
+    for line, row in enumerate(rows, start=2):
+        try:
+            products.append(Product.model_validate(row))
+        except ValidationError as e:
+            fields = ", ".join(str(err["loc"][0]) for err in e.errors() if err["loc"])
+            errors.append(f"line {line}: invalid {fields or 'row'}")
+
+    counts = Counter(p.id for p in products)
+    duplicates = sorted(i for i, n in counts.items() if n > 1)
+    if duplicates:
+        errors.append(f"duplicate ids: {', '.join(duplicates)}")
+    if errors:
+        raise ValueError(f"{path.name} rejected: " + "; ".join(errors))
+    return products
+
+
+def apply_schema(conn: psycopg.Connection) -> None:
+    conn.execute(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+
+def upsert_products(conn: psycopg.Connection, products: list[Product]) -> int:
+    with conn.cursor() as cur:
+        cur.executemany(UPSERT_SQL, [p.model_dump() for p in products])
+    return len(products)
+
+
+def main() -> None:
+    settings = get_settings()
+    parser = argparse.ArgumentParser(description="Validate a product CSV and upsert it into Postgres.")
+    parser.add_argument("--csv", type=Path, default=settings.catalog_csv, help="CSV file to load")
+    args = parser.parse_args()
+
+    products = read_products(args.csv)
+    # One transaction: commits on success, rolls back everything on any error.
+    with psycopg.connect(str(settings.database_url)) as conn:
+        apply_schema(conn)
+        count = upsert_products(conn, products)
+    print(f"Loaded {count} products into Postgres")
+
+
+if __name__ == "__main__":
+    main()

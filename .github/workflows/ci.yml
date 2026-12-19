@@ -8,6 +8,22 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: retail
+          POSTGRES_PASSWORD: retail
+          POSTGRES_DB: retail
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U retail -d retail"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://retail:retail@localhost:5432/retail
     steps:
       - uses: actions/checkout@v4
 
@@ -27,5 +43,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build image
-        run: docker build -t retail-search-platform .
+      - name: Start stack
+        run: docker compose up --build -d --wait
+
+      - name: Smoke test
+        run: |
+          curl --fail --silent localhost:8000/products/P001
+          test "$(curl --silent -o /dev/null -w '%{http_code}' localhost:8000/products/NOPE)" = "404"
+
+      - name: Stop stack
+        if: always()
+        run: docker compose down

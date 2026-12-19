@@ -1,0 +1,31 @@
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field, PostgresDsn, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class Settings(BaseSettings):
+    """Read from environment variables (case-insensitive), then a local .env file."""
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    database_url: PostgresDsn
+    db_pool_min_size: int = Field(default=1, ge=1)
+    db_pool_max_size: int = Field(default=5, ge=1)
+    db_pool_timeout_seconds: float = Field(default=10.0, gt=0)
+    catalog_csv: Path = ROOT / "data" / "products.csv"
+
+    @model_validator(mode="after")
+    def check_pool_sizes(self) -> "Settings":
+        if self.db_pool_max_size < self.db_pool_min_size:
+            raise ValueError("DB_POOL_MAX_SIZE must be >= DB_POOL_MIN_SIZE")
+        return self
+
+
+# Parsed once and reused; a missing DATABASE_URL fails here with a clear error.
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
