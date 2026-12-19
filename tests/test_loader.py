@@ -36,7 +36,7 @@ def count_rows(conn):
 def test_read_valid_csv(tmp_path):
     products = read_products(write_csv(tmp_path, [VALID]))
 
-    assert products == [Product(**VALID)]
+    assert products == [Product.model_validate(VALID)]
     assert products[0].price == 9.99
 
 
@@ -80,7 +80,7 @@ def test_loading_twice_is_idempotent(db, settings):
 
 
 def test_upsert_updates_existing_product(db):
-    changed = Product(**{**VALID, "id": "P001", "price": "99.00"})
+    changed = Product.model_validate({**VALID, "id": "P001", "price": "99.00"})
 
     upsert_products(db, [changed])
 

@@ -30,7 +30,12 @@ class Settings(BaseSettings):
         return self
 
 
+def load_settings() -> Settings:
+    # Fields come from the environment, which the type checker can't see.
+    return Settings()  # pyright: ignore[reportCallIssue]
+
+
 # Parsed once and reused; a missing DATABASE_URL fails here with a clear error.
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    return load_settings()

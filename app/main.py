@@ -1,6 +1,6 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from psycopg_pool import ConnectionPool
@@ -38,7 +38,7 @@ def get_cache(request: Request) -> ProductCache:
 Pool = Annotated[ConnectionPool, Depends(get_pool)]
 Cache = Annotated[ProductCache, Depends(get_cache)]
 
-NOT_FOUND = {404: {"description": "Product not found"}}
+NOT_FOUND: dict[int | str, dict[str, Any]] = {404: {"description": "Product not found"}}
 
 
 def not_found(product_id: str) -> HTTPException:

@@ -45,6 +45,9 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
+      - name: Type check
+        run: uv run pyright
+
       - name: Run tests
         run: uv run pytest -v
 
