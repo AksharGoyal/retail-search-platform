@@ -9,12 +9,13 @@ All product data is synthetic.
 ## Architecture
 
 ```
-data/products.csv ──► loader (validate + upsert) ──► Postgres
-                              │                          ▲
-                              └─ invalidate ──► Redis    │ miss
-                                                  ▲      │
-client ──► FastAPI ── GET /products/{id} ─────────┴──────┘   (cache-aside)
-                  └── PATCH ──► Postgres, then delete Redis key
+data/products.csv ──► loader (validate + upsert) ──► Postgres  (source of truth)
+                              ├─ invalidate ──► Redis
+                              └─ bulk index ──► Elasticsearch
+
+client ──► FastAPI ── GET /products/{id} ──► Redis, on miss Postgres   (cache-aside)
+                  ├── PATCH /products/{id} ─► Postgres, delete Redis key, re-index document
+                  └── GET /search?q= ───────► Elasticsearch (BM25)
 ```
 
 ## Run it
@@ -25,7 +26,7 @@ client ──► FastAPI ── GET /products/{id} ─────────�
 docker compose up --build
 ```
 
-This starts Postgres and Redis, runs the loader once to create the table and load the catalog, then starts the API after the load succeeds.
+This starts Postgres, Redis and Elasticsearch, runs the loader once to load and index the catalog, then starts the API after the load succeeds. Elasticsearch needs about 1 GB of memory available to Docker.
 
 Open http://localhost:8000/docs for interactive API docs.
 
@@ -37,7 +38,8 @@ Requires [uv](https://docs.astral.sh/uv/) and Docker for Postgres.
 uv sync
 echo 'DATABASE_URL=postgresql://retail:retail@localhost:5432/retail' > .env
 echo 'REDIS_URL=redis://localhost:6379/0' >> .env
-docker compose up -d db redis
+echo 'ELASTICSEARCH_URL=http://localhost:9200' >> .env
+docker compose up -d db redis elasticsearch
 uv run python -m app.loader
 uv run uvicorn app.main:app --reload
 ```
@@ -56,6 +58,9 @@ Settings are read from environment variables, or from a local `.env` file, which
 | `REDIS_URL` | unset | Redis for caching. Unset disables the cache |
 | `CACHE_TTL_SECONDS` | `300` | How long a cached product lives |
 | `REDIS_TIMEOUT_SECONDS` | `0.2` | Give up on Redis and fall back to Postgres after this |
+| `ELASTICSEARCH_URL` | unset | Elasticsearch for `/search`. Unset disables search (503) and indexing |
+| `SEARCH_INDEX` | `products` | Index name |
+| `ELASTICSEARCH_TIMEOUT_SECONDS` | `2` | Request timeout for Elasticsearch |
 
 Docker Compose builds `DATABASE_URL` from `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB`, with local defaults of `retail`. `POSTGRES_PORT` and `API_PORT` change the host ports if 5432 or 8000 are taken.
 
@@ -74,24 +79,26 @@ The loader:
 2. Rejects duplicate IDs.
 3. Upserts every row in a single transaction, so either the whole file loads or nothing changes.
 
-Running it again is safe: rows are updated in place, never duplicated. After loading, it deletes the cached copies of every loaded product, so changed prices show up immediately.
+Running it again is safe: rows are updated in place, never duplicated. After the Postgres commit, it deletes the cached copies of every loaded product, so changed prices show up immediately, then bulk-indexes all products into Elasticsearch, using the product ID as the document ID so re-indexing never duplicates.
 
 ## Tests
 
 ```bash
-docker compose up -d db redis
+docker compose up -d db redis elasticsearch
 uv run pytest
 ```
 
-34 tests, most against real Postgres 18 and Redis 8:
+55 tests, most against real Postgres 18, Redis 8 and Elasticsearch 9:
 - **API:** list, lookup, 404, out-of-stock items, and changes in the database showing up through the API.
 - **Loader:** bad prices, negative stock, empty names, wrong types, unknown columns, duplicate IDs, all errors reported together, loading twice is idempotent, upserts update existing rows.
 - **Database:** the `CHECK` constraint rejects a negative price, even when inserted directly.
 - **Caching:** miss then hit, TTL set, a direct database write stays hidden until invalidation, `PATCH` deletes the key, 404s aren't cached, Redis down still serves from Postgres, cache disabled.
 - **Updates:** partial `PATCH`, 404 for unknown IDs, and 422 for empty bodies, invalid values or fields that can't be changed.
+- **Search:** best match first, scores in descending order, stemming, category and in-stock filters, exact-match category, `size` vs `total`, `PATCH` changes showing up in search, 422 for empty or oversized requests, 503 when Elasticsearch is down or not configured.
+- **Known gap, kept as a test:** queries that share no words with relevant products ("earphones", "parka", "trainers") return nothing.
 - **Configuration:** `DATABASE_URL` is required, non-Postgres URLs and invalid pool sizes are rejected.
 
-CI runs the tests against Postgres and Redis service containers, then starts the full compose stack and smoke-tests the API, including a cache hit.
+CI type-checks with pyright, runs the tests against Postgres, Redis and Elasticsearch service containers, then starts the full compose stack and smoke-tests the API, including a cache hit and a search.
 
 ## API
 
@@ -100,11 +107,47 @@ CI runs the tests against Postgres and Redis service containers, then starts the
 | GET | `/products` | All products, ordered by ID |
 | GET | `/products/{id}` | One product, or `404`. Header `X-Cache: HIT`, `MISS` or `BYPASS` |
 | PATCH | `/products/{id}` | Update `price` and/or `stock`. Returns the updated product |
+| GET | `/search?q=` | Products ranked by relevance. Optional `category`, `in_stock=true`, `size` (1–50, default 10) |
 
 ```bash
 curl -i localhost:8000/products/P001
 curl -X PATCH localhost:8000/products/P001 -H 'Content-Type: application/json' -d '{"price": 99.0}'
+curl 'localhost:8000/search?q=waterproof+boots&in_stock=true'
 ```
+
+## Search
+
+Keyword search in Elasticsearch, ranked by **BM25**, Elasticsearch's default scoring. A product scores higher when the query's words:
+- appear more often in it, with diminishing returns,
+- are rare across the catalog, so "waterproof" counts for more than "for",
+- appear in a shorter field, so a match in a 4-word name beats one in a long description.
+
+**Field boosts:** a match in `name` counts 3×, in `category` or `brand` 2×, in `description` 1×.
+
+**Text analysis:** the English analyzer lowercases, removes stop words and stems, so "hike" matches "Hiking" and "hikes".
+
+**Filters** (`category`, `in_stock`) narrow the results without changing scores. `category` is an exact match: `Outdoors` works, `outdoors` doesn't.
+
+Example results:
+
+| Query | Top results |
+|---|---|
+| `waterproof boots` | Summit Waterproof Hiking Boots (14.9), Basecamp 2-Person Tent (1.8) |
+| `rain jacket` | StormShield Rain Jacket (16.0) |
+| `coat` with `in_stock=true` | nothing: the only coat is sold out |
+
+### Where keyword search fails
+
+BM25 matches **words**, not meaning. Relevant products are missed when they're described in different words:
+
+| Query | Missed product | Why |
+|---|---|---|
+| `earphones` | PocketBeat Earbuds, QuietWave Headphones | No shared word |
+| `parka` | Alpine Down Winter Coat | No shared word |
+| `trainers` | TrailRunner 5 Running Shoes | No shared word |
+| `waterproof` | StormShield Rain Jacket | Its description says "keeps rain out" |
+
+These are kept as tests. Vector search, which matches by meaning, is the planned fix, measured against BM25 on a fixed set of queries.
 
 ## Performance
 
@@ -161,6 +204,7 @@ app/
   config.py       # typed settings from environment variables
   db.py           # connection pool
   cache.py        # Redis cache-aside helper that falls back when Redis is down
+  search.py       # Elasticsearch mappings, bulk indexing, BM25 query
   loader.py       # CSV → validate → upsert into Postgres → invalidate cache
 scripts/
   benchmark.py    # latency measurements
@@ -172,6 +216,7 @@ tests/
   conftest.py     # fresh database and empty cache per test
   test_api.py
   test_cache.py
+  test_search.py
   test_config.py
   test_loader.py
 ```
@@ -198,7 +243,21 @@ Routes only call `repository.py`. When storage moved from a JSON file to Postgre
 
 **Cache hits are served as stored JSON, without validation.** That skips three steps on every hit. The risk: if `Product`'s fields change, old cache entries would be returned in the old shape. Bumping the version in the cache key (`product:v1:…`) on any schema change makes old entries unreachable, and the TTL clears them out.
 
-**Docker image installs dependencies before copying code.** Docker caches each layer, so changing code doesn't reinstall packages. The app runs as a non-root user. Image size: 338 MB on `python:3.13-slim`.
+**Postgres is the source of truth; Elasticsearch is a rebuildable copy.** Writes go to Postgres first. The search index is updated afterwards and can always be rebuilt by re-running the loader. Search results may be briefly out of date, but the data is never lost. Pages that must be exact, like checkout, read price and stock from Postgres.
+
+**Keep the index in sync with a dual write, not a change stream.** `PATCH` updates Postgres, then re-indexes that one document. If indexing fails, the request still succeeds, the error is logged, and search shows the old values until the next loader run. That's simple and fine at this scale. The robust alternatives are an outbox table or change data capture (Debezium reading the Postgres log into a queue), which guarantee every change reaches the index, at the cost of more infrastructure.
+
+**Explicit mappings with `dynamic: strict`.** Search fields are `text` with the English analyzer. Filter fields are `keyword` for exact matching, with a `.text` sub-field so they're searchable too. Prices are `scaled_float`, stored as cents. Strict mode rejects any document with unexpected fields, instead of letting Elasticsearch guess a type.
+
+**`best_fields` with a 0.3 tie-breaker.** The score comes mostly from the best-matching field, plus 30% of the others. A product matching "rain jacket" in its name isn't outscored by one that mentions "rain" in several fields. The boost values (3×, 2×, 1×) are reasonable starting points, not yet tuned: tuning needs a set of judged queries, which comes with the vector search comparison.
+
+**Filters in `filter`, not `must`.** Filters don't affect scoring and Elasticsearch can cache them, so they're faster and the ranking only reflects the query text.
+
+**Search fails with 503, without falling back to Postgres.** A `LIKE '%boots%'` fallback would return unranked, unstemmed results that behave differently from normal search, which is more confusing than a clear "temporarily unavailable".
+
+**One shard, no replicas.** Right for 15 products and a single local node. Production would use replicas for availability and size shards by data volume.
+
+**Docker image installs dependencies before copying code.** Docker caches each layer, so changing code doesn't reinstall packages. The app runs as a non-root user. Image size: 454 MB on `python:3.13-slim`.
 
 **Configuration from the environment, validated with pydantic-settings.** No connection strings or credentials in the Python code, following the twelve-factor app approach: the same image runs anywhere, with config injected at runtime. `DATABASE_URL` has no default on purpose, so a misconfigured deployment fails at startup instead of quietly connecting to the wrong database. Tuning values such as pool sizes have safe defaults. Compose's `retail`/`retail` defaults are for local development only; a real deployment would supply `DATABASE_URL` from a secret manager.
 

@@ -32,9 +32,23 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+      elasticsearch:
+        image: docker.elastic.co/elasticsearch/elasticsearch:9.6.0
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: "false"
+          ES_JAVA_OPTS: -Xms512m -Xmx512m
+        ports:
+          - 9200:9200
+        options: >-
+          --health-cmd "curl -fs http://localhost:9200/_cluster/health?wait_for_status=yellow"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 20
     env:
       DATABASE_URL: postgresql://retail@localhost:5432/retail
       REDIS_URL: redis://localhost:6379/0
+      ELASTICSEARCH_URL: http://localhost:9200
     steps:
       - uses: actions/checkout@v4
 
@@ -65,6 +79,7 @@ jobs:
           curl --fail --silent localhost:8000/products/P001
           test "$(curl --silent -D - -o /dev/null localhost:8000/products/P001 | grep -i '^x-cache:' | tr -d '\r' | awk '{print $2}')" = "HIT"
           test "$(curl --silent -o /dev/null -w '%{http_code}' localhost:8000/products/NOPE)" = "404"
+          curl --fail --silent 'localhost:8000/search?q=waterproof+boots' | grep -q '"id":"P003"'
 
       - name: Stop stack
         if: always()
