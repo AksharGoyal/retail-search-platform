@@ -6,6 +6,7 @@ from pathlib import Path
 import psycopg
 from pydantic import ValidationError
 
+from app.cache import create_cache
 from app.config import ROOT, get_settings
 from app.models import Product
 
@@ -71,6 +72,11 @@ def main() -> None:
     with psycopg.connect(str(settings.database_url)) as conn:
         apply_schema(conn)
         count = upsert_products(conn, products)
+
+    # After commit: drop cached copies so readers don't see pre-load prices until TTL expiry.
+    cache = create_cache(settings)
+    cache.delete(p.id for p in products)
+    cache.close()
     print(f"Loaded {count} products into Postgres")
 
 
