@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, PostgresDsn, RedisDsn, model_validator
+from pydantic import Field, HttpUrl, PostgresDsn, RedisDsn, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,6 +22,11 @@ class Settings(BaseSettings):
     redis_url: RedisDsn | None = None
     cache_ttl_seconds: int = Field(default=300, gt=0)
     redis_timeout_seconds: float = Field(default=0.2, gt=0)
+
+    # Unset disables search: /search returns 503 and the loader skips indexing.
+    elasticsearch_url: HttpUrl | None = None
+    search_index: str = Field(default="products", min_length=1)
+    elasticsearch_timeout_seconds: float = Field(default=2.0, gt=0)
 
     @model_validator(mode="after")
     def check_pool_sizes(self) -> "Settings":

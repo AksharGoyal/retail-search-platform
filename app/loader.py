@@ -7,6 +7,7 @@ from typing import LiteralString, cast
 import psycopg
 from pydantic import ValidationError
 
+from app import search
 from app.cache import create_cache
 from app.config import ROOT, get_settings
 from app.models import Product
@@ -66,7 +67,7 @@ def upsert_products(conn: psycopg.Connection, products: list[Product]) -> int:
 
 def main() -> None:
     settings = get_settings()
-    parser = argparse.ArgumentParser(description="Validate a product CSV and upsert it into Postgres.")
+    parser = argparse.ArgumentParser(description="Validate a product CSV, upsert it into Postgres and index it for search.")
     parser.add_argument("--csv", type=Path, default=settings.catalog_csv, help="CSV file to load")
     args = parser.parse_args()
 
@@ -81,6 +82,14 @@ def main() -> None:
     cache.delete(p.id for p in products)
     cache.close()
     print(f"Loaded {count} products into Postgres")
+
+    # Postgres is the source of truth; the search index is a copy rebuilt from it.
+    es = search.create_client(settings)
+    if es is not None:
+        search.ensure_index(es, settings.search_index)
+        indexed = search.index_products(es, settings.search_index, products, refresh=True)
+        es.close()
+        print(f"Indexed {indexed} products into Elasticsearch")
 
 
 if __name__ == "__main__":
