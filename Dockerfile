@@ -14,6 +14,7 @@ RUN uv sync --frozen --no-dev --no-install-project
 
 COPY app ./app
 COPY data ./data
+COPY sql ./sql
 
 RUN useradd --create-home appuser
 USER appuser
