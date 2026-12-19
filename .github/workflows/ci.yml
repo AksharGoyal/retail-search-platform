@@ -13,8 +13,9 @@ jobs:
         image: postgres:18
         env:
           POSTGRES_USER: retail
-          POSTGRES_PASSWORD: retail
           POSTGRES_DB: retail
+          # Throwaway container reachable only from this runner, so no password is needed.
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports:
           - 5432:5432
         options: >-
@@ -22,8 +23,18 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     env:
-      DATABASE_URL: postgresql://retail:retail@localhost:5432/retail
+      DATABASE_URL: postgresql://retail@localhost:5432/retail
+      REDIS_URL: redis://localhost:6379/0
     steps:
       - uses: actions/checkout@v4
 
@@ -49,6 +60,7 @@ jobs:
       - name: Smoke test
         run: |
           curl --fail --silent localhost:8000/products/P001
+          test "$(curl --silent -D - -o /dev/null localhost:8000/products/P001 | grep -i '^x-cache:' | tr -d '\r' | awk '{print $2}')" = "HIT"
           test "$(curl --silent -o /dev/null -w '%{http_code}' localhost:8000/products/NOPE)" = "404"
 
       - name: Stop stack
