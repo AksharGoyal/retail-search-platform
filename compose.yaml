@@ -3,6 +3,7 @@ x-app-env: &app-env
   DATABASE_URL: postgresql://${POSTGRES_USER:-retail}:${POSTGRES_PASSWORD:-retail}@db:5432/${POSTGRES_DB:-retail}
   REDIS_URL: redis://redis:6379/0
   CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-300}
+  ELASTICSEARCH_URL: http://elasticsearch:9200
 
 services:
   db:
@@ -32,6 +33,23 @@ services:
       timeout: 3s
       retries: 10
 
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.6.0
+    environment:
+      discovery.type: single-node
+      # Local development only: no TLS or login. Never expose this port publicly.
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    ports:
+      - "${ELASTICSEARCH_PORT:-9200}:9200"
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+
   loader:
     image: retail-search-platform
     build: .
@@ -41,6 +59,8 @@ services:
       db:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      elasticsearch:
         condition: service_healthy
 
   api:
@@ -62,3 +82,4 @@ services:
 
 volumes:
   postgres-data:
+  es-data:
