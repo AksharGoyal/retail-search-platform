@@ -57,9 +57,9 @@ class ProductCache:
             return
         try:
             self.client.delete(*keys)
-        except RedisError as e:
+        except RedisError:
             # The entry stays stale until its TTL expires.
-            logger.error("cache invalidation failed for %d keys: %s", len(keys), e)
+            logger.exception("cache invalidation failed for %d keys", len(keys))
 
     def close(self) -> None:
         if self.client is not None:
