@@ -16,6 +16,22 @@ on:
       - "LICENSE"
 
 jobs:
+  # Fast style and bug-pattern checks, no services needed; runs in parallel with the tests.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Lint
+        run: uv run --frozen --only-dev ruff check --output-format github
+
+      - name: Check formatting
+        run: uv run --frozen --only-dev ruff format --check
+
   test:
     runs-on: ubuntu-latest
     services:

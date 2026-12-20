@@ -2,7 +2,8 @@ import pytest
 from redis import Redis
 from starlette.requests import Request
 
-from app.main import app, get_rate_limiter
+from app.dependencies import get_rate_limiter
+from app.main import app
 from app.ratelimit import RateLimiter, client_key
 
 

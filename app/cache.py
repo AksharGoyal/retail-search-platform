@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Iterable
+from itertools import batched
 
 from pydantic import ValidationError
 from redis import Redis, RedisError
@@ -67,8 +68,8 @@ class ProductCache:
         try:
             # A full catalog load can invalidate 40k+ keys: send DELs of 1,000 keys in one round trip.
             pipe = self.client.pipeline(transaction=False)
-            for start in range(0, len(keys), 1000):
-                pipe.delete(*keys[start : start + 1000])
+            for chunk in batched(keys, 1000, strict=False):
+                pipe.delete(*chunk)
             pipe.execute()
         except RedisError:
             # The entry stays stale until its TTL expires.

@@ -31,7 +31,7 @@ def client_key(request: Request) -> str:
     return str(ip)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Decision:
     allowed: bool
     limit: int

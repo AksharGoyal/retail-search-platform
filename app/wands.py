@@ -7,6 +7,7 @@ WANDS has no prices, stock or brands: price and stock are generated (synthetic, 
 
 import csv
 import hashlib
+import logging
 import math
 import random
 import sys
@@ -32,6 +33,8 @@ GRADES = {"Exact": 2, "Partial": 1, "Irrelevant": 0}
 # WANDS descriptions and feature lists can exceed csv's default 128 KB field limit.
 csv.field_size_limit(sys.maxsize)
 
+logger = logging.getLogger(__name__)
+
 
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -48,7 +51,7 @@ def fetch(data_dir: Path) -> None:
         path = data_dir / name
         if path.exists() and sha256(path) == expected:
             continue
-        print(f"Fetching WANDS {name}")
+        logger.info("fetching WANDS %s", name)
         partial = path.with_suffix(".part")
         urllib.request.urlretrieve(f"{BASE_URL}/{name}", partial)
         actual = sha256(partial)
@@ -98,9 +101,10 @@ def convert(data_dir: Path) -> Path:
     if target.exists():
         return target
     partial = target.with_suffix(".part")
-    with (data_dir / "product.csv").open(newline="", encoding="utf-8") as src, partial.open(
-        "w", newline="", encoding="utf-8"
-    ) as dst:
+    with (
+        (data_dir / "product.csv").open(newline="", encoding="utf-8") as src,
+        partial.open("w", newline="", encoding="utf-8") as dst,
+    ):
         writer = csv.DictWriter(dst, fieldnames=CATALOG_FIELDS)
         writer.writeheader()
         for row in csv.DictReader(src, delimiter="\t"):
@@ -126,7 +130,7 @@ def prepare(data_dir: Path) -> Path:
     return convert(data_dir)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class JudgedQuery:
     query: str
     # Product ID -> grade (2 Exact, 1 Partial, 0 Irrelevant). Unjudged products count as 0.
