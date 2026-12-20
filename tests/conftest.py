@@ -39,6 +39,9 @@ def use_test_targets() -> None:
     os.environ["SEARCH_INDEX"] = TEST_INDEX
     os.environ["CATALOG_SOURCE"] = "sample"
     os.environ["ADMIN_API_KEY"] = TEST_ADMIN_KEY
+    # Never call a real, billed model from tests; assistant tests use a fake.
+    os.environ["LLM_PROVIDER"] = "api"
+    os.environ["LLM_API_KEY"] = ""
     if base.redis_url is not None:
         os.environ["REDIS_URL"] = with_path(str(base.redis_url), f"/{TEST_REDIS_DB}")
     get_settings.cache_clear()

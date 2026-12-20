@@ -73,6 +73,15 @@ Environment variables, or a local `.env` file (git-ignored). Validated at startu
 | `RRF_K` | `60` | Rank fusion constant |
 | `ADMIN_API_KEY` | unset | Needed for `PATCH`. Unset or empty: writes refused |
 | `SEARCH_RATE_LIMIT_PER_MINUTE` | `60` | Searches per client IP per minute. `0` disables |
+| `LLM_PROVIDER` | `local` | `local`: small model in-process. `api`: any OpenAI-compatible API |
+| `LLM_LOCAL_MODEL` | `Qwen/Qwen2.5-0.5B-Instruct` | Model for `local` (baked into the Docker image) |
+| `LLM_DEVICE` | `cpu` | `mps` uses the Mac GPU (outside Docker) |
+| `LLM_MAX_NEW_TOKENS` | `160` | Longest answer the model may write |
+| `LLM_BASE_URL` / `LLM_MODEL` / `LLM_API_KEY` | Hugging Face router / `google/gemma-3-12b-it` / unset | For `api`. Without a key, a remote API counts as not configured |
+| `LLM_TIMEOUT_SECONDS` | `60` | Give up on the API after this |
+| `ASSISTANT_MIN_SIMILARITY` | `0.45` | Off-topic cut-off (calibrated on WANDS) |
+| `ASSISTANT_CONTEXT_SIZE` | `5` | Products shown to the model |
+| `ASSISTANT_RATE_LIMIT_PER_MINUTE` | `10` | Questions per client IP per minute. `0` disables |
 
 Compose builds `DATABASE_URL` from `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` (default `retail`). `POSTGRES_PORT`, `REDIS_PORT`, `ELASTICSEARCH_PORT` and `API_PORT` change host ports.
 
@@ -83,7 +92,7 @@ docker compose up -d db redis elasticsearch
 uv run pytest
 ```
 
-108 tests, mostly against real Postgres, Redis and Elasticsearch with the real embedding model, on the 15-product sample. They use their own database (`retail_test`), index (`products_test`) and Redis DB (15), so they never touch the dev catalog.
+149 tests, mostly against real Postgres, Redis and Elasticsearch with the real embedding model, on the 15-product sample. They use their own database (`retail_test`), index (`products_test`) and Redis DB (15), so they never touch the dev catalog.
 
 | Area | What's covered |
 |---|---|
@@ -99,6 +108,7 @@ uv run pytest
 | Semantic and hybrid | synonyms, described needs, nonsense returns nothing, filters inside kNN, hybrid keeps both kinds of win, keyword still works without the model |
 | WANDS | conversion, category fallback, deterministic synthetic values, cached files reused, wrong hash rejected, graded labels, NDCG |
 | Rank fusion | agreement wins, rank not score, the effect of k, stable ties |
+| Assistant (fake model) | reply parsing, wrong prices and discount claims removed, unknown and out-of-stock products dropped, poor text rebuilt, copied example rejected, off-topic refused without calling the model, live database prices, 503 when the model fails, rate limit, never calls a real model |
 | Configuration | `DATABASE_URL` required, bad URLs and pool sizes rejected |
 
 **CI** (GitHub Actions): pyright type check, the full test suite against service containers, then the whole Compose stack with smoke tests (cache hit, keyword search, semantic search).

@@ -74,12 +74,12 @@ class RateLimiter:
             self.client.close()
 
 
-def create_rate_limiter(settings: Settings) -> RateLimiter:
-    if settings.redis_url is None or settings.search_rate_limit_per_minute == 0:
-        return RateLimiter(None, settings.search_rate_limit_per_minute)
+def create_rate_limiter(settings: Settings, name: str, limit: int) -> RateLimiter:
+    if settings.redis_url is None or limit == 0:
+        return RateLimiter(None, limit, name)
     client = Redis.from_url(
         str(settings.redis_url),
         socket_timeout=settings.redis_timeout_seconds,
         socket_connect_timeout=settings.redis_timeout_seconds,
     )
-    return RateLimiter(client, settings.search_rate_limit_per_minute)
+    return RateLimiter(client, limit, name)

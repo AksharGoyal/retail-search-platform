@@ -7,7 +7,8 @@ from elasticsearch import Elasticsearch
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from psycopg_pool import ConnectionPool
 
-from app import repository, search
+from app import assistant, repository, search
+from app.assistant import LLM, AssistantAnswer, AssistantQuestion, create_llm
 from app.auth import require_admin
 from app.cache import ProductCache, create_cache
 from app.config import Settings, get_settings
@@ -26,7 +27,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     pool.open(wait=True, timeout=settings.db_pool_timeout_seconds)
     app.state.pool = pool
     app.state.cache = create_cache(settings)
-    app.state.rate_limiter = create_rate_limiter(settings)
+    app.state.rate_limiter = create_rate_limiter(settings, "search", settings.search_rate_limit_per_minute)
+    app.state.assistant_limiter = create_rate_limiter(settings, "assistant", settings.assistant_rate_limit_per_minute)
+    app.state.llm = create_llm(settings)
     app.state.search = search.create_client(settings)
     app.state.embedder = start_embedder(settings) if app.state.search is not None else None
     yield
@@ -34,6 +37,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.search.close()
     app.state.cache.close()
     app.state.rate_limiter.close()
+    app.state.assistant_limiter.close()
     pool.close()
 
 
@@ -70,6 +74,14 @@ async def get_embedder(request: Request) -> Embedder | None:
 
 async def get_rate_limiter(request: Request) -> RateLimiter:
     return request.app.state.rate_limiter
+
+
+async def get_assistant_limiter(request: Request) -> RateLimiter:
+    return request.app.state.assistant_limiter
+
+
+async def get_llm(request: Request) -> LLM | None:
+    return request.app.state.llm
 
 
 async def get_app_settings() -> Settings:
@@ -150,10 +162,7 @@ SEARCH_UNAVAILABLE: dict[int | str, dict[str, Any]] = {
 }
 
 
-def limit_search(
-    request: Request, response: Response, limiter: Annotated[RateLimiter, Depends(get_rate_limiter)]
-) -> None:
-    # Search is the expensive endpoint (embedding + kNN), so it's the one worth protecting.
+def enforce_limit(limiter: RateLimiter, request: Request, response: Response, what: str) -> None:
     if not limiter.enabled:
         return
     decision = limiter.hit(client_key(request))
@@ -161,10 +170,23 @@ def limit_search(
     if not decision.allowed:
         raise HTTPException(
             status_code=429,
-            detail=f"Rate limit exceeded: {decision.limit} searches per minute",
+            detail=f"Rate limit exceeded: {decision.limit} {what} per minute",
             headers={**headers, "Retry-After": str(decision.retry_after)},
         )
     response.headers.update(headers)
+
+
+def limit_search(
+    request: Request, response: Response, limiter: Annotated[RateLimiter, Depends(get_rate_limiter)]
+) -> None:
+    # Search is the expensive endpoint (embedding + kNN), so it's the one worth protecting.
+    enforce_limit(limiter, request, response, "searches")
+
+
+def limit_assistant(
+    request: Request, response: Response, limiter: Annotated[RateLimiter, Depends(get_assistant_limiter)]
+) -> None:
+    enforce_limit(limiter, request, response, "questions")
 
 
 @app.get("/search", responses=SEARCH_UNAVAILABLE, dependencies=[Depends(limit_search)])
@@ -211,3 +233,56 @@ def search_products(
     except search.SearchError:
         logger.exception("%s search failed for %r", mode, query)
         raise HTTPException(status_code=503, detail="Search is temporarily unavailable") from None
+
+
+ASSISTANT_ERRORS: dict[int | str, dict[str, Any]] = {
+    429: {"description": "Too many questions from this client; retry after Retry-After seconds"},
+    503: {"description": "Search or the language model is not configured or unavailable"},
+}
+
+
+@app.post("/assistant", responses=ASSISTANT_ERRORS, dependencies=[Depends(limit_assistant)])
+def ask_assistant(
+    body: AssistantQuestion,
+    es: SearchClient,
+    embedder: EmbedderDep,
+    llm: Annotated[LLM | None, Depends(get_llm)],
+    pool: Pool,
+    settings: AppSettings,
+) -> AssistantAnswer:
+    question = body.question.strip()
+    if not question:
+        raise HTTPException(status_code=422, detail="question must contain non-whitespace text")
+    if es is None or embedder is None or llm is None:
+        raise HTTPException(status_code=503, detail="Assistant is not configured")
+    index = settings.search_index
+    try:
+        # Guardrail 1: refuse without calling the model unless some product is close in meaning
+        # or has every word of the question in its name (brand and model names).
+        closest = search.semantic_search(
+            es, index, embedder, question, size=1, min_similarity=settings.assistant_min_similarity
+        )
+        if not closest.results and not search.has_name_match(es, index, question):
+            return assistant.refuse(question)
+        # Only in-stock products: the assistant shouldn't recommend something the shopper can't buy.
+        hits = search.hybrid_search(
+            es,
+            index,
+            embedder,
+            question,
+            in_stock=True,
+            size=settings.assistant_context_size,
+            min_similarity=settings.semantic_min_similarity,
+            candidates=settings.hybrid_candidates,
+            rrf_k=settings.rrf_k,
+        )
+    except search.SearchError:
+        logger.exception("assistant retrieval failed for %r", question)
+        raise HTTPException(status_code=503, detail="Search is temporarily unavailable") from None
+    # The index can lag behind writes: the model sees, and the response returns, current database rows.
+    products = repository.get_products_by_ids(pool, [hit.product.id for hit in hits.results])
+    try:
+        return assistant.recommend(llm, question, products)
+    except assistant.LLMError:
+        logger.exception("assistant model call failed for %r", question)
+        raise HTTPException(status_code=503, detail="Assistant is temporarily unavailable") from None

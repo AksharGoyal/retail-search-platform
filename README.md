@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/ci.yml)
 
-A product search backend for an online store: a REST API over **43,000 real products**, with keyword, semantic and hybrid search, caching, auth and rate limiting, and an evaluation on **480 real customer queries**.
+A product search backend for an online store: a REST API over **43,000 real products**, with keyword, semantic and hybrid search, a **shopping assistant** (RAG with guardrails), caching, auth and rate limiting, and an evaluation on **480 real customer queries**.
 
-**Stack:** Python 3.13 · FastAPI · Postgres · Redis · Elasticsearch · sentence-transformers · Docker Compose · pytest · GitHub Actions
+**Stack:** Python 3.13 · FastAPI · Postgres · Redis · Elasticsearch · sentence-transformers · transformers (Qwen2.5-0.5B) · Docker Compose · pytest · GitHub Actions
 
 ## Results at a glance
 
@@ -12,8 +12,9 @@ A product search backend for an online store: a REST API over **43,000 real prod
 |---|---|
 | Search quality, 480 real queries | **Hybrid NDCG@10 0.724** vs keyword 0.698 vs semantic 0.658 |
 | Search latency (p50) | keyword 4 ms · hybrid 17 ms |
+| Shopping assistant, 24 test questions | **24 of 24**: in-stock picks, no invented discounts, off-topic refused · 0.8 s p50 on a Mac GPU |
 | Product lookup latency (p50) | **0.70 ms**, down from 1.42 ms after profiling |
-| Tests | 108, against real Postgres, Redis and Elasticsearch, run in CI |
+| Tests | 149, against real Postgres, Redis and Elasticsearch, run in CI |
 
 **Data:** [WANDS](https://github.com/wayfair/WANDS), Wayfair's public product search dataset (MIT): real furniture and home products, real queries, human relevance labels. WANDS has no prices or stock, so those are **synthetic** (fixed seed).
 
@@ -26,6 +27,7 @@ export ADMIN_API_KEY=$(openssl rand -hex 32)   # optional: lets you change produ
 docker compose up --build
 ```
 
+- **First build:** downloads the embedding model and the assistant's model (~1 GB) into the image.
 - **First run:** downloads the dataset (~96 MB) and embeds 43k products. Takes several minutes.
 - **Later runs:** the catalog is already loaded, so the API is up in under a minute.
 
@@ -62,6 +64,19 @@ curl 'localhost:8000/search?q=turquoise+pillows&mode=hybrid&size=3'
 ```text
 adaliz fleurs turquoise throw pillow · noriega turquoise geometric pillow · turquoise waters indoor/outdoor pillow
 ```
+
+**Ask the shopping assistant.** It picks in-stock products; every price comes from the database:
+
+```bash
+curl -X POST localhost:8000/assistant -H 'Content-Type: application/json' \
+  -d '{"question": "a lamp for reading in bed"}'
+```
+```json
+{"answer": "The best fit is the north reading 31 '' table lamp (Table Lamps, $341.69, in stock).",
+ "products": [{"id": "W37641", "price": 341.69, "stock": 145, ...}], "refused": false, ...}
+```
+
+Off-topic questions are refused (`"refused": true`), and discount questions get "This store doesn't offer discounts or coupons." In Docker the model runs on CPU, so an answer takes up to a minute; natively on a Mac GPU it takes about a second ([details](docs/assistant.md)).
 
 **Filters:** exact category, in stock only:
 
@@ -106,7 +121,7 @@ curl -X PATCH localhost:8000/products/W7465 \
 | The `PATCH` above without the `X-API-Key` header | `401` `{"detail": "Invalid or missing API key"}` |
 | `PATCH` (with the key) and `{"price": -5}` | `422` "Input should be greater than 0" |
 | `curl 'localhost:8000/search?q=%20'` | `422` `{"detail": "q must contain non-whitespace text"}` |
-| More than 60 searches in a minute | `429` with a `Retry-After` header |
+| More than 60 searches (or 10 assistant questions) in a minute | `429` with a `Retry-After` header |
 
 ## How it works
 
@@ -118,7 +133,8 @@ client ──► FastAPI
              ├─ GET   /products/{id}  → Redis cache, else Postgres
              ├─ GET   /products       → Postgres, paginated
              ├─ PATCH /products/{id}  → API key → Postgres → clear cache → re-index
-             └─ GET   /search         → rate limit → Elasticsearch: keyword, semantic or hybrid
+             ├─ GET   /search         → rate limit → Elasticsearch: keyword, semantic or hybrid
+             └─ POST  /assistant      → off-topic check → hybrid search → Postgres → small LLM → checks
 ```
 
 - **Postgres** holds the truth. **Elasticsearch** is a copy for search that can always be rebuilt.
@@ -126,6 +142,7 @@ client ──► FastAPI
 - **Redis** caches single products and counts searches per client for the rate limit. If Redis is down, both are skipped and the API keeps working.
 - **Semantic search** uses a small local model (all-MiniLM-L6-v2): free, offline, no API key.
 - **Hybrid** merges the keyword and semantic rankings by position (reciprocal rank fusion).
+- **The assistant** retrieves in-stock products, lets a small local model pick 1–3, then checks the answer in code: unknown products dropped, wrong prices and discount claims removed, poor text rebuilt from database fields.
 
 ## Key decisions
 
@@ -138,6 +155,8 @@ client ──► FastAPI
 | Rate limit counted in Redis | One shared count across API processes | Fixed window allows bursts at the boundary |
 | Writes need an API key, refused if none is set | A missing config can't open writes to everyone | One shared key, no per-user access |
 | Keyset pagination | Page 800 as fast as page 1 | Can't jump to page N |
+| Assistant facts enforced in code, not the prompt | A 0.5B model picks well but writes poorly and copies examples | Most answers are template text |
+| Free local model, not a paid API | No account, no cost, offline | Slow on CPU in Docker (~48 s per answer) |
 | Runs locally, not hosted | Free hosting can't fit Elasticsearch or the model | Reviewers run it with one command |
 
 Full reasoning for every choice: **[docs/decisions.md](docs/decisions.md)**.
@@ -146,7 +165,7 @@ Full reasoning for every choice: **[docs/decisions.md](docs/decisions.md)**.
 
 ```bash
 docker compose up -d db redis elasticsearch
-uv run pytest      # 108 tests, ~30 s
+uv run pytest      # 149 tests, ~30 s
 uv run pyright     # type check
 ```
 
@@ -157,6 +176,7 @@ Tests use their own database and index, so they never touch the loaded catalog. 
 | Doc | What's in it |
 |---|---|
 | [docs/search.md](docs/search.md) | How each search mode works, both evaluations, where each mode wins and fails |
+| [docs/assistant.md](docs/assistant.md) | How the shopping assistant works, its guardrails, results, and how the model was chosen |
 | [docs/performance.md](docs/performance.md) | How lookup latency was halved: measurements, cause, fixes |
 | [docs/operations.md](docs/operations.md) | Running without Docker, loading data, all settings, what the tests cover |
 | [docs/decisions.md](docs/decisions.md) | Every design decision with its trade-off |
@@ -169,6 +189,7 @@ app/
   models.py        product schema and validation
   repository.py    SQL queries
   search.py        Elasticsearch: indexing, keyword, semantic, hybrid
+  assistant.py     shopping assistant: prompt, model backends, guardrails
   embeddings.py    local embedding model
   cache.py         Redis cache
   auth.py          API key check
@@ -176,7 +197,7 @@ app/
   loader.py        load a catalog into Postgres and Elasticsearch
   wands.py         download and convert the WANDS dataset
   config.py, db.py settings and connection pool
-scripts/           evaluate.py (search quality), benchmark.py (latency)
+scripts/           evaluate.py (search quality), eval_assistant.py, benchmark.py (latency)
 sql/schema.sql     tables and constraints
 data/products.csv  15-product sample used by tests and CI
 tests/             one file per area

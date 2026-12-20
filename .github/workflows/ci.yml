@@ -91,6 +91,8 @@ jobs:
         # The 15-product sample keeps CI fast and independent of the WANDS download.
         env:
           CATALOG_SOURCE: sample
+          # CI never calls the assistant, so skip baking its 1 GB model into the image.
+          BAKE_LLM: "false"
         run: docker compose up --build -d --wait
 
       - name: Smoke test
