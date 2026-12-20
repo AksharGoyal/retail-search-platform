@@ -28,6 +28,8 @@ client ──► FastAPI ── GET /products/{id} ──► Redis, on miss Post
 docker compose up --build
 ```
 
+To allow `PATCH`, set a key first: `export ADMIN_API_KEY=$(openssl rand -hex 32)`. Without it the API is read-only.
+
 This starts Postgres, Redis and Elasticsearch, runs the loader to load and index the catalog, then starts the API after the load succeeds. The first run fetches WANDS (~96 MB, kept in a Docker volume) and embeds all 43k products, which takes a while on CPU (see [Loading data](#loading-data)). Later runs see the same catalog is already loaded and skip straight to the API. `CATALOG_SOURCE=sample docker compose up --build` uses the 15-product sample instead. Elasticsearch needs about 1 GB of memory available to Docker. The image includes the embedding model, so containers never download it at runtime.
 
 Open http://localhost:8000/docs for interactive API docs.
@@ -70,6 +72,8 @@ Settings are read from environment variables, or from a local `.env` file, which
 | `EMBEDDING_DEVICE` | `cpu` | Where the model runs |
 | `SEMANTIC_MIN_SIMILARITY` | `0.25` | Cosine similarity below this is treated as unrelated |
 | `HYBRID_CANDIDATES` | `50` | Results taken from each ranker before fusing |
+| `ADMIN_API_KEY` | unset | Required in the `X-API-Key` header for `PATCH`. Unset or empty: every write is refused |
+| `SEARCH_RATE_LIMIT_PER_MINUTE` | `60` | Searches per client IP per minute, counted in Redis. `0` (or no Redis) disables the limit |
 | `RRF_K` | `60` | Rank fusion constant: higher flattens the gap between top ranks |
 
 Docker Compose builds `DATABASE_URL` from `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB`, with local defaults of `retail`. `POSTGRES_PORT` and `API_PORT` change the host ports if 5432 or 8000 are taken.
@@ -114,9 +118,11 @@ docker compose up -d db redis elasticsearch
 uv run pytest
 ```
 
-90 tests, most against real Postgres 18, Redis 8 and Elasticsearch 9, with the real embedding model, on the 15-product sample catalog. Tests use their own database (`retail_test`), index (`products_test`) and Redis DB (15), so running them never wipes the dev catalog:
+108 tests, most against real Postgres 18, Redis 8 and Elasticsearch 9, with the real embedding model, on the 15-product sample catalog. Tests use their own database (`retail_test`), index (`products_test`) and Redis DB (15), so running them never wipes the dev catalog:
 - **API:** pagination (pages, walking the whole catalog via `next_after`, last page, invalid limits), lookup, 404, out-of-stock items, and changes in the database showing up through the API.
 - **Loader:** bad prices, negative stock, empty names, wrong types, unknown columns, duplicate IDs, all errors reported together, loading twice is idempotent, upserts update existing rows, products missing from the file are deleted, an unchanged catalog is skipped only while both stores still hold it.
+- **Auth:** `PATCH` without a key, with a wrong key (nothing changes), or with no key configured (unset or empty) gets `401`; reads need no key.
+- **Rate limiting:** IPv4 and IPv6 /64 client keys, forwarded headers ignored, the limit-th request allowed and the next blocked with `Retry-After`, separate counts per client, a new window resets, counters expire, Redis down fails open, `429` from `/search` while product reads still work.
 - **WANDS:** conversion to the app schema, category fallback, de-duplicated features, deterministic synthetic values, cached files reused, a download with the wrong hash rejected, labels graded, NDCG.
 - **Database:** the `CHECK` constraint rejects a negative price, even when inserted directly.
 - **Caching:** miss then hit, TTL set, a direct database write stays hidden until invalidation, `PATCH` deletes the key, 404s aren't cached, Redis down still serves from Postgres, cache disabled.
@@ -134,14 +140,14 @@ CI type-checks with pyright, runs the tests against Postgres, Redis and Elastics
 |--------|------|---------|
 | GET | `/products?limit=&after=` | One page of products ordered by ID as text, so `W10` comes before `W2` (`limit` 1–200, default 50). `next_after` is the ID to pass as `after` for the next page, `null` on the last |
 | GET | `/products/{id}` | One product, or `404`. Header `X-Cache: HIT`, `MISS` or `BYPASS` |
-| PATCH | `/products/{id}` | Update `price` and/or `stock`. Returns the updated product |
-| GET | `/search?q=` | Products ranked by relevance. Optional `mode` (`keyword` default, `semantic`, `hybrid`), `category`, `in_stock=true`, `size` (1–50, default 10) |
+| PATCH | `/products/{id}` | Update `price` and/or `stock`. Needs header `X-API-Key: $ADMIN_API_KEY`, else `401`. Returns the updated product |
+| GET | `/search?q=` | Products ranked by relevance. Optional `mode` (`keyword` default, `semantic`, `hybrid`), `category`, `in_stock=true`, `size` (1–50, default 10). Rate-limited per client IP: `X-RateLimit-Limit`/`X-RateLimit-Remaining` headers, `429` with `Retry-After` when exceeded |
 
 ```bash
 curl 'localhost:8000/products?limit=3'
 curl 'localhost:8000/products?limit=3&after=W10'
 curl -i localhost:8000/products/W7465
-curl -X PATCH localhost:8000/products/W7465 -H 'Content-Type: application/json' -d '{"price": 99.0}'
+curl -X PATCH localhost:8000/products/W7465 -H "X-API-Key: $ADMIN_API_KEY" -H 'Content-Type: application/json' -d '{"price": 99.0}'
 curl 'localhost:8000/search?q=salon+chair&in_stock=true'
 curl 'localhost:8000/search?q=turquoise+pillows&mode=hybrid'
 ```
@@ -163,7 +169,7 @@ Keyword search, ranked by **BM25**, Elasticsearch's default scoring. A product s
 
 **Filters** (`category`, `in_stock`) narrow the results without changing scores. `category` is an exact match: `Outdoors` works, `outdoors` doesn't.
 
-Example results:
+Example results on the 15-product sample catalog:
 
 | Query | Top results |
 |---|---|
@@ -173,7 +179,7 @@ Example results:
 
 ### Where keyword search fails
 
-BM25 matches **words**, not meaning. Relevant products are missed when they're described in different words:
+BM25 matches **words**, not meaning. Relevant products are missed when they're described in different words (sample catalog):
 
 | Query | Missed product | Why |
 |---|---|---|
@@ -254,9 +260,9 @@ Where each mode wins:
 
 **What the numbers say:** semantic search wins on synonyms and described needs. Keyword search wins on brand names and exact terms, which a sentence model barely represents. Hybrid keeps both kinds of win and misses only one query. It can also pull a correct semantic #1 down to #2 when BM25 strongly prefers something else ("cold weather clothing").
 
-**Limits:** 15 products and 15 queries, so one query moves recall by about 0.07. Labels are binary and written by one person. The next step is more queries and a larger catalog before tuning anything. "parka" fails in all three modes: the model doesn't place it near "down winter coat". A larger model or adding synonyms at index time are the options to test.
+**Limits:** 15 products and 15 queries, so one query moves recall by about 0.07. Labels are binary and written by one person. That's why the project moved to WANDS: on 480 real queries the ranking of keyword vs semantic flips (see above). "parka" fails in all three modes: the model doesn't place it near "down winter coat". A larger model or adding synonyms at index time are the options to test.
 
-**Latency** (`waterproof boots`, 1,000 requests after 100 warm-up, Docker on a MacBook):
+**Latency on the sample catalog** (`waterproof boots`, 1,000 requests after 100 warm-up, Docker on a MacBook; WANDS latencies are in the table above):
 
 | Mode | p50 | p95 | p99 |
 |---|---|---|---|
@@ -269,6 +275,8 @@ Nearly all the extra time is embedding the query: timed alone inside the contain
 ## Performance
 
 `GET /products/{id}`, 5,000 sequential requests over one keep-alive connection, after 500 warm-up requests. Measured on a MacBook (Apple Silicon) with Postgres and Redis in local Docker containers, 15 products. Each figure is the median of 4 runs, with cache-on and cache-off runs alternating to reduce noise.
+
+At 43k products (WANDS, one quick run of 500 requests cycling through 100 IDs, the benchmark now reads IDs from the catalog): HTTP p50 0.81 ms, p95 1.70 ms; in-process Postgres lookup p50 0.60 ms vs Redis 0.20 ms. A primary key lookup barely slows down as the table grows, because the index depth grows logarithmically.
 
 ### Where the time went
 
@@ -321,6 +329,8 @@ app/
   config.py       # typed settings from environment variables
   db.py           # connection pool
   cache.py        # Redis cache-aside helper that falls back when Redis is down
+  auth.py         # X-API-Key check for writes, constant-time, fails closed
+  ratelimit.py    # per-IP fixed-window search limit, counted in Redis
   search.py       # Elasticsearch mappings, indexing, keyword, kNN and hybrid (RRF) search
   embeddings.py   # local embedding model, loaded once per process
   loader.py       # CSV → validate → sync Postgres → invalidate cache → index; skips unchanged catalogs
@@ -343,6 +353,8 @@ tests/
   test_semantic.py
   test_config.py
   test_loader.py
+  test_auth.py
+  test_ratelimit.py
   test_rrf.py
   test_wands.py
 ```
@@ -425,7 +437,9 @@ Routes only call `repository.py`. When storage moved from a JSON file to Postgre
 
 **Cache single products only, not `/products` or 404s.** Single-product reads are the hot path and easy to invalidate by key. A cached full list would need invalidating on every change to any product. Not caching 404s means a product created later shows up immediately. The cost is that repeated lookups of a missing ID always reach Postgres.
 
-**`PATCH` has no authentication yet.** Fine for a local demo. A real deployment would need auth before allowing price changes.
+**One admin API key for writes, checked in constant time, failing closed.** `PATCH` changes prices, so it needs `X-API-Key`. The comparison uses `secrets.compare_digest`, so response time doesn't reveal how many characters matched. If no key is configured, including Compose's empty default, every write is refused rather than allowed. A single shared key is enough for one internal admin; several clients would need per-client keys (stored hashed, revocable) or OAuth.
+
+**Search rate limit: fixed one-minute window per client IP, counted in Redis.** Each search runs `INCR` on `ratelimit:search:<ip>:<minute>` and sets a 60-second expiry, in one round trip. `INCR` is atomic, so several API processes share one correct count, which an in-memory counter per process couldn't do. Only `/search` is limited, because it's the expensive endpoint (query embedding + kNN). Trade-offs: a fixed window allows up to 2× the limit across a window boundary (59 s and 61 s). A sliding window or token bucket smooths that at the cost of more Redis work. If Redis is down the limit is skipped (fail open), the same choice as the cache: an availability bug in a protection layer shouldn't take search down. Client identity is the connection's IP only, since `X-Forwarded-For` can be forged by clients. Behind a proxy, the real IP would come from a header only that proxy sets. IPv6 clients are grouped by /64, since one user typically controls a whole block.
 
 **Postgres 18.** The current major version, so a new project starts with the longest support window.
 

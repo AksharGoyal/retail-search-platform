@@ -9,13 +9,15 @@ component:  in-process timing of a Postgres lookup vs a Redis lookup, without HT
 
 import argparse
 import http.client
+import json
 import statistics
 import time
 from collections import Counter
 from collections.abc import Callable
 from urllib.parse import urlparse
 
-PRODUCT_IDS = [f"P{i:03d}" for i in range(1, 16)]
+# Requests cycle through this many real product IDs, read from the catalog at start-up.
+SAMPLE_SIZE = 100
 
 
 def summarize(label: str, samples_ms: list[float]) -> None:
@@ -27,13 +29,13 @@ def summarize(label: str, samples_ms: list[float]) -> None:
     )
 
 
-def time_calls(fn: Callable[[str], object], requests: int, warmup: int) -> list[float]:
+def time_calls(fn: Callable[[str], object], ids: list[str], requests: int, warmup: int) -> list[float]:
     for i in range(warmup):
-        fn(PRODUCT_IDS[i % len(PRODUCT_IDS)])
+        fn(ids[i % len(ids)])
     samples = []
     for i in range(requests):
         start = time.perf_counter()
-        fn(PRODUCT_IDS[i % len(PRODUCT_IDS)])
+        fn(ids[i % len(ids)])
         samples.append((time.perf_counter() - start) * 1000)
     return samples
 
@@ -45,6 +47,12 @@ def bench_http(base_url: str, requests: int, warmup: int, label: str) -> None:
     conn = http.client.HTTPConnection(url.hostname, url.port or 80)
     cache_status: Counter[str] = Counter()
 
+    # Works with any catalog: take the first page of IDs from the API itself.
+    conn.request("GET", f"/products?limit={SAMPLE_SIZE}")
+    ids = [p["id"] for p in json.loads(conn.getresponse().read())["items"]]
+    if not ids:
+        raise SystemExit("no products: run the loader first")
+
     def get(product_id: str) -> None:
         conn.request("GET", f"/products/{product_id}")
         response = conn.getresponse()
@@ -53,7 +61,7 @@ def bench_http(base_url: str, requests: int, warmup: int, label: str) -> None:
             raise RuntimeError(f"{product_id}: HTTP {response.status}")
         cache_status[response.getheader("X-Cache", "none")] += 1
 
-    samples = time_calls(get, requests, warmup)
+    samples = time_calls(get, ids, requests, warmup)
     conn.close()
     summarize(label, samples)
     print(f"{'':<22} X-Cache: {dict(cache_status)}")
@@ -71,14 +79,15 @@ def bench_component(requests: int, warmup: int) -> None:
     pool = create_pool(settings)
     pool.open(wait=True)
     cache = create_cache(settings)
-    for pid in PRODUCT_IDS:
-        product = repository.get_product(pool, pid)
-        if product is None:
-            raise SystemExit(f"{pid} not in database: run the loader first")
+    products = repository.get_products_page(pool, after=None, limit=SAMPLE_SIZE)
+    if not products:
+        raise SystemExit("no products: run the loader first")
+    for product in products:
         cache.set(product)
+    ids = [p.id for p in products]
 
-    summarize("postgres lookup", time_calls(lambda pid: repository.get_product(pool, pid), requests, warmup))
-    summarize("redis lookup", time_calls(cache.get, requests, warmup))
+    summarize("postgres lookup", time_calls(lambda pid: repository.get_product(pool, pid), ids, requests, warmup))
+    summarize("redis lookup", time_calls(cache.get, ids, requests, warmup))
     cache.close()
     pool.close()
 
