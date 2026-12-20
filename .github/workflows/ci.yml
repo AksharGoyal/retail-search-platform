@@ -59,6 +59,12 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
+      # The embedding model (~90 MB) is downloaded once and reused across runs.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-all-MiniLM-L6-v2
+
       - name: Type check
         run: uv run pyright
 
@@ -80,6 +86,7 @@ jobs:
           test "$(curl --silent -D - -o /dev/null localhost:8000/products/P001 | grep -i '^x-cache:' | tr -d '\r' | awk '{print $2}')" = "HIT"
           test "$(curl --silent -o /dev/null -w '%{http_code}' localhost:8000/products/NOPE)" = "404"
           curl --fail --silent 'localhost:8000/search?q=waterproof+boots' | grep -q '"id":"P003"'
+          curl --fail --silent 'localhost:8000/search?q=earphones&mode=semantic' | grep -q '"id":"P008"'
 
       - name: Stop stack
         if: always()

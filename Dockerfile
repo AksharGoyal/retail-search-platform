@@ -10,7 +10,16 @@ WORKDIR /app
 
 # Dependencies first, so code changes don't invalidate this cached layer.
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+# uv's download cache lives in a build cache mount: reused across builds, never stored in the image.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-install-project
+
+# Bake the embedding model into the image: containers start without downloading it.
+ARG EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
+ENV EMBEDDING_MODEL=${EMBEDDING_MODEL} \
+    HF_HOME=/opt/huggingface
+RUN python -c "import os; from sentence_transformers import SentenceTransformer; SentenceTransformer(os.environ['EMBEDDING_MODEL'])"
+ENV HF_HUB_OFFLINE=1
 
 COPY app ./app
 COPY data ./data

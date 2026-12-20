@@ -28,6 +28,16 @@ class Settings(BaseSettings):
     search_index: str = Field(default="products", min_length=1)
     elasticsearch_timeout_seconds: float = Field(default=2.0, gt=0)
 
+    # Semantic and hybrid search need Elasticsearch plus a local embedding model (downloaded on first use).
+    semantic_search_enabled: bool = True
+    embedding_model: str = Field(default="sentence-transformers/all-MiniLM-L6-v2", min_length=1)
+    embedding_device: str = "cpu"
+    # Cosine similarity below this counts as "not related", so nonsense queries return nothing.
+    semantic_min_similarity: float = Field(default=0.25, ge=-1, le=1)
+    # Hybrid: candidates taken from each ranker before fusing, and the RRF damping constant.
+    hybrid_candidates: int = Field(default=50, ge=1, le=1000)
+    rrf_k: int = Field(default=60, ge=1)
+
     @model_validator(mode="after")
     def check_pool_sizes(self) -> "Settings":
         if self.db_pool_max_size < self.db_pool_min_size:
