@@ -11,11 +11,11 @@ All product data is synthetic.
 ```
 data/products.csv ──► loader (validate + upsert) ──► Postgres  (source of truth)
                               ├─ invalidate ──► Redis
-                              └─ bulk index ──► Elasticsearch
+                              └─ embed + bulk index ──► Elasticsearch  (text + 384-d vectors)
 
 client ──► FastAPI ── GET /products/{id} ──► Redis, on miss Postgres   (cache-aside)
                   ├── PATCH /products/{id} ─► Postgres, delete Redis key, re-index document
-                  └── GET /search?q= ───────► Elasticsearch (BM25)
+                  └── GET /search?q=&mode= ─► Elasticsearch: BM25, kNN on vectors, or both fused (RRF)
 ```
 
 ## Run it
@@ -26,7 +26,7 @@ client ──► FastAPI ── GET /products/{id} ──► Redis, on miss Post
 docker compose up --build
 ```
 
-This starts Postgres, Redis and Elasticsearch, runs the loader once to load and index the catalog, then starts the API after the load succeeds. Elasticsearch needs about 1 GB of memory available to Docker.
+This starts Postgres, Redis and Elasticsearch, runs the loader once to load and index the catalog, then starts the API after the load succeeds. Elasticsearch needs about 1 GB of memory available to Docker. The image includes the embedding model, so containers never download it at runtime.
 
 Open http://localhost:8000/docs for interactive API docs.
 
@@ -61,6 +61,12 @@ Settings are read from environment variables, or from a local `.env` file, which
 | `ELASTICSEARCH_URL` | unset | Elasticsearch for `/search`. Unset disables search (503) and indexing |
 | `SEARCH_INDEX` | `products` | Index name |
 | `ELASTICSEARCH_TIMEOUT_SECONDS` | `2` | Request timeout for Elasticsearch |
+| `SEMANTIC_SEARCH_ENABLED` | `true` | Load the embedding model and index vectors. `false` makes semantic and hybrid return 503 |
+| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Local embedding model, downloaded on first use |
+| `EMBEDDING_DEVICE` | `cpu` | Where the model runs |
+| `SEMANTIC_MIN_SIMILARITY` | `0.25` | Cosine similarity below this is treated as unrelated |
+| `HYBRID_CANDIDATES` | `50` | Results taken from each ranker before fusing |
+| `RRF_K` | `60` | Rank fusion constant: higher flattens the gap between top ranks |
 
 Docker Compose builds `DATABASE_URL` from `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB`, with local defaults of `retail`. `POSTGRES_PORT` and `API_PORT` change the host ports if 5432 or 8000 are taken.
 
@@ -79,7 +85,7 @@ The loader:
 2. Rejects duplicate IDs.
 3. Upserts every row in a single transaction, so either the whole file loads or nothing changes.
 
-Running it again is safe: rows are updated in place, never duplicated. After the Postgres commit, it deletes the cached copies of every loaded product, so changed prices show up immediately, then bulk-indexes all products into Elasticsearch, using the product ID as the document ID so re-indexing never duplicates.
+Running it again is safe: rows are updated in place, never duplicated. After the Postgres commit, it deletes the cached copies of every loaded product, so changed prices show up immediately, then embeds every product (name, category and description, in one batch) and bulk-indexes them into Elasticsearch, using the product ID as the document ID so re-indexing never duplicates.
 
 ## Tests
 
@@ -88,17 +94,18 @@ docker compose up -d db redis elasticsearch
 uv run pytest
 ```
 
-55 tests, most against real Postgres 18, Redis 8 and Elasticsearch 9:
+74 tests, most against real Postgres 18, Redis 8 and Elasticsearch 9, with the real embedding model:
 - **API:** list, lookup, 404, out-of-stock items, and changes in the database showing up through the API.
 - **Loader:** bad prices, negative stock, empty names, wrong types, unknown columns, duplicate IDs, all errors reported together, loading twice is idempotent, upserts update existing rows.
 - **Database:** the `CHECK` constraint rejects a negative price, even when inserted directly.
 - **Caching:** miss then hit, TTL set, a direct database write stays hidden until invalidation, `PATCH` deletes the key, 404s aren't cached, Redis down still serves from Postgres, cache disabled.
 - **Updates:** partial `PATCH`, 404 for unknown IDs, and 422 for empty bodies, invalid values or fields that can't be changed.
 - **Search:** best match first, scores in descending order, stemming, category and in-stock filters, exact-match category, `size` vs `total`, `PATCH` changes showing up in search, 422 for empty or oversized requests, 503 when Elasticsearch is down or not configured.
-- **Known gap, kept as a test:** queries that share no words with relevant products ("earphones", "parka", "trainers") return nothing.
+- **Known gap, kept as a test:** in keyword mode, queries that share no words with relevant products ("earphones", "parka", "trainers") return nothing.
+- **Semantic and hybrid:** synonyms and described needs find the right product, nonsense returns nothing, filters apply inside kNN, `PATCH` keeps the vector, hybrid keeps both brand-name and synonym wins, 503 without the model while keyword search keeps working, rank fusion and eval metrics unit-tested.
 - **Configuration:** `DATABASE_URL` is required, non-Postgres URLs and invalid pool sizes are rejected.
 
-CI type-checks with pyright, runs the tests against Postgres, Redis and Elasticsearch service containers, then starts the full compose stack and smoke-tests the API, including a cache hit and a search.
+CI type-checks with pyright, runs the tests against Postgres, Redis and Elasticsearch service containers, then starts the full compose stack and smoke-tests the API, including a cache hit, a keyword search and a semantic search.
 
 ## API
 
@@ -107,17 +114,22 @@ CI type-checks with pyright, runs the tests against Postgres, Redis and Elastics
 | GET | `/products` | All products, ordered by ID |
 | GET | `/products/{id}` | One product, or `404`. Header `X-Cache: HIT`, `MISS` or `BYPASS` |
 | PATCH | `/products/{id}` | Update `price` and/or `stock`. Returns the updated product |
-| GET | `/search?q=` | Products ranked by relevance. Optional `category`, `in_stock=true`, `size` (1–50, default 10) |
+| GET | `/search?q=` | Products ranked by relevance. Optional `mode` (`keyword` default, `semantic`, `hybrid`), `category`, `in_stock=true`, `size` (1–50, default 10) |
 
 ```bash
 curl -i localhost:8000/products/P001
 curl -X PATCH localhost:8000/products/P001 -H 'Content-Type: application/json' -d '{"price": 99.0}'
 curl 'localhost:8000/search?q=waterproof+boots&in_stock=true'
+curl 'localhost:8000/search?q=earphones&mode=hybrid'
 ```
 
 ## Search
 
-Keyword search in Elasticsearch, ranked by **BM25**, Elasticsearch's default scoring. A product scores higher when the query's words:
+Three modes on one endpoint, all in Elasticsearch: `keyword` (BM25), `semantic` (vectors) and `hybrid` (both).
+
+### Keyword (BM25)
+
+Keyword search, ranked by **BM25**, Elasticsearch's default scoring. A product scores higher when the query's words:
 - appear more often in it, with diminishing returns,
 - are rare across the catalog, so "waterproof" counts for more than "for",
 - appear in a shorter field, so a match in a 4-word name beats one in a long description.
@@ -147,7 +159,62 @@ BM25 matches **words**, not meaning. Relevant products are missed when they're d
 | `trainers` | TrailRunner 5 Running Shoes | No shared word |
 | `waterproof` | StormShield Rain Jacket | Its description says "keeps rain out" |
 
-These are kept as tests. Vector search, which matches by meaning, is the planned fix, measured against BM25 on a fixed set of queries.
+These are kept as tests. Semantic search fixes some of them, measured below.
+
+### Semantic (vectors)
+
+A local model, [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2), turns each product's name, category and description into 384 numbers (an **embedding**). Texts with similar meaning get vectors pointing in similar directions. A query is embedded the same way, and Elasticsearch returns the products with the highest **cosine similarity**, using an HNSW graph (approximate nearest neighbours, exact at this size).
+
+- Vectors are normalized to length 1 and stored as a `dense_vector` field next to the text fields: one index, one write path, no second database.
+- Filters run **inside** the kNN search, so asking for 5 in-stock products returns 5 in-stock products, not "the 5 nearest, minus the sold-out ones".
+- kNN always has a nearest neighbour, even for nonsense. A minimum cosine similarity of 0.25 drops unrelated results. It was picked from measured scores: nonsense queries ("zzzzqqq", "dog food", "car tyres") scored 0.15–0.28 against their closest product, real matches 0.29–0.78. It's a precision/recall dial: higher drops more junk and more weak true matches, such as "trainers" (0.29).
+
+### Hybrid (rank fusion)
+
+Runs both searches and merges them with **reciprocal rank fusion**: each product scores `1/(60 + rank)` in each list, summed. RRF uses positions only, so BM25 scores (0 to ~20) and cosine scores (−1 to 1) never have to be put on the same scale. A product near the top of both lists wins. One found by only one method still appears. Implemented in Python, about 15 lines, rather than with Elasticsearch's built-in `rrf` retriever.
+
+### Evaluation
+
+[`eval/golden.csv`](eval/golden.csv) has 15 queries, each with hand-labelled relevant products, written before looking at results. They mix exact names, a brand, synonyms, and needs described in plain language.
+
+```bash
+uv run python -m scripts.evaluate --per-query
+```
+
+| Mode | Precision@5 | Recall@5 | MRR | Queries with no relevant hit |
+|---|---|---|---|---|
+| keyword | 0.19 | 0.73 | 0.63 | 4 of 15 |
+| semantic | 0.19 | 0.79 | **0.83** | 2 of 15 |
+| hybrid | **0.24** | **0.86** | **0.83** | **1 of 15** |
+
+- **Recall@5:** share of the relevant products found in the top 5.
+- **MRR** (mean reciprocal rank): 1 if the first relevant result is ranked first, ½ if second, and so on, averaged over queries.
+- **Precision@5:** share of the top 5 that is relevant. It looks low for every mode because most queries have only 1–2 relevant products out of 15, so even a perfect ranking scores 0.2–0.4. Recall and MRR are the more useful numbers here.
+
+Where each mode wins:
+
+| Query | keyword | semantic | hybrid |
+|---|---|---|---|
+| `earphones` | nothing | both headphones, top 2 | both, top 2 |
+| `trainers` | nothing | running shoes first | running shoes first |
+| `something to keep me dry in a storm` | rain jacket 2nd, after the coffee maker | rain jacket 1st | rain jacket 1st |
+| `Northpeak` (brand) | all 4 products | nothing | all 4 products |
+| `cold weather clothing` | winter coat 2nd | winter coat 1st | winter coat 2nd |
+| `parka` | nothing | nothing | nothing |
+
+**What the numbers say:** semantic search wins on synonyms and described needs. Keyword search wins on brand names and exact terms, which a sentence model barely represents. Hybrid keeps both kinds of win and misses only one query. It can also pull a correct semantic #1 down to #2 when BM25 strongly prefers something else ("cold weather clothing").
+
+**Limits:** 15 products and 15 queries, so one query moves recall by about 0.07. Labels are binary and written by one person. The next step is more queries and a larger catalog before tuning anything. "parka" fails in all three modes: the model doesn't place it near "down winter coat". A larger model or adding synonyms at index time are the options to test.
+
+**Latency** (`waterproof boots`, 1,000 requests after 100 warm-up, Docker on a MacBook):
+
+| Mode | p50 | p95 | p99 |
+|---|---|---|---|
+| keyword | 2.9 ms | 6.3 ms | 9.3 ms |
+| semantic | 9.4 ms | 30.8 ms | 48.8 ms |
+| hybrid | 9.9 ms | 29.7 ms | 45.8 ms |
+
+Nearly all the extra time is embedding the query: timed alone inside the container, it takes 6.9 ms at p50 and 25.7 ms at p95 (3.6 ms / 4.2 ms natively on the Mac, where PyTorch isn't sharing Docker's CPUs). Hybrid costs barely more than semantic because the BM25 query is cheap. Caching query embeddings would help for repeated searches.
 
 ## Performance
 
@@ -204,10 +271,14 @@ app/
   config.py       # typed settings from environment variables
   db.py           # connection pool
   cache.py        # Redis cache-aside helper that falls back when Redis is down
-  search.py       # Elasticsearch mappings, bulk indexing, BM25 query
+  search.py       # Elasticsearch mappings, indexing, keyword, kNN and hybrid (RRF) search
+  embeddings.py   # local embedding model, loaded once per process
   loader.py       # CSV → validate → upsert into Postgres → invalidate cache
 scripts/
   benchmark.py    # latency measurements
+  evaluate.py     # precision@k, recall@k and MRR per search mode
+eval/
+  golden.csv      # hand-labelled queries and relevant products
 sql/
   schema.sql      # products table with constraints
 data/
@@ -217,6 +288,7 @@ tests/
   test_api.py
   test_cache.py
   test_search.py
+  test_semantic.py
   test_config.py
   test_loader.py
 ```
@@ -249,7 +321,7 @@ Routes only call `repository.py`. When storage moved from a JSON file to Postgre
 
 **Explicit mappings with `dynamic: strict`.** Search fields are `text` with the English analyzer. Filter fields are `keyword` for exact matching, with a `.text` sub-field so they're searchable too. Prices are `scaled_float`, stored as cents. Strict mode rejects any document with unexpected fields, instead of letting Elasticsearch guess a type.
 
-**`best_fields` with a 0.3 tie-breaker.** The score comes mostly from the best-matching field, plus 30% of the others. A product matching "rain jacket" in its name isn't outscored by one that mentions "rain" in several fields. The boost values (3×, 2×, 1×) are reasonable starting points, not yet tuned: tuning needs a set of judged queries, which comes with the vector search comparison.
+**`best_fields` with a 0.3 tie-breaker.** The score comes mostly from the best-matching field, plus 30% of the others. A product matching "rain jacket" in its name isn't outscored by one that mentions "rain" in several fields. The boost values (3×, 2×, 1×) are reasonable starting points, not yet tuned. The golden query set makes tuning measurable, but 15 queries are too few to tune against without overfitting.
 
 **Filters in `filter`, not `must`.** Filters don't affect scoring and Elasticsearch can cache them, so they're faster and the ranking only reflects the query text.
 
@@ -257,7 +329,23 @@ Routes only call `repository.py`. When storage moved from a JSON file to Postgre
 
 **One shard, no replicas.** Right for 15 products and a single local node. Production would use replicas for availability and size shards by data volume.
 
-**Docker image installs dependencies before copying code.** Docker caches each layer, so changing code doesn't reinstall packages. The app runs as a non-root user. Image size: 454 MB on `python:3.13-slim`.
+**Docker image installs dependencies before copying code.** Docker caches each layer, so changing code doesn't reinstall packages. uv's download cache lives in a build cache mount, so it never ends up in the image. The app runs as a non-root user. Image size: 2.27 GB on `python:3.13-slim`, up from 454 MB before vector search. PyTorch alone is about 700 MB, even as the CPU-only build.
+
+**CPU-only PyTorch on Linux.** The default Linux PyTorch wheels bundle CUDA (GPU) libraries worth several GB. `pyproject.toml` points uv at PyTorch's CPU index for Linux only, so Docker and CI get the small build and macOS keeps the normal one. A query embedding with this model takes a few milliseconds on CPU, so a GPU isn't needed. To shrink the image further, an ONNX runtime (for example `fastembed`) can replace PyTorch, at the cost of a different library and model format.
+
+**The embedding model is baked into the image.** Downloading it at container start would add seconds, depend on Hugging Face being reachable, and could silently fetch a different version. The image sets `HF_HUB_OFFLINE=1`, so the container only uses its own copy.
+
+**A small local model, not an embedding API.** all-MiniLM-L6-v2 is free, runs offline, and keeps query text on our own machines. The cost is quality: larger or hosted models handle rare words like "parka" better. The eval script makes switching measurable: change `EMBEDDING_MODEL`, re-run the loader, re-run the eval.
+
+**Vectors in Elasticsearch, not a separate vector database.** At this size one system handles text, vectors and filters, with one write path. A dedicated vector database (pgvector, Qdrant) becomes worth it with tens of millions of vectors or when vector search needs to scale separately from text search.
+
+**Full float vectors with plain HNSW.** Elasticsearch quantizes vectors by default (int8 or BBQ) to save memory. With 15 products memory doesn't matter, and full precision keeps the eval exact. At millions of products, quantization cuts memory several times over for a small recall loss, worth measuring with the same golden set.
+
+**Rank fusion in Python, with k = 60.** Hybrid runs two ordinary queries (50 candidates each) and fuses them in a pure function, so it's unit-tested without Elasticsearch and works the same on any Elasticsearch version. The cost is two round trips, and a product outside the top 50 of both lists can't appear. k = 60 is the value from the original RRF paper: it flattens rank differences, so agreement between the two lists counts for more than a single first place (a unit test shows a small k flipping that). It is not tuned; the golden set is too small to tune it without overfitting.
+
+**Semantic search degrades, keyword search doesn't.** If the model fails to load, the API still starts, logs the error, and keyword search keeps working. Semantic and hybrid return 503. The loader, by contrast, fails if the model can't load, so the index never ends up half-built with no vectors.
+
+**`PATCH` re-embeds the product.** Indexing replaces the whole document, so the vector is sent again. That costs a few milliseconds per update. A partial update could skip it while only price and stock can change, but then a future name change would leave a stale vector.
 
 **Configuration from the environment, validated with pydantic-settings.** No connection strings or credentials in the Python code, following the twelve-factor app approach: the same image runs anywhere, with config injected at runtime. `DATABASE_URL` has no default on purpose, so a misconfigured deployment fails at startup instead of quietly connecting to the wrong database. Tuning values such as pool sizes have safe defaults. Compose's `retail`/`retail` defaults are for local development only; a real deployment would supply `DATABASE_URL` from a secret manager.
 
