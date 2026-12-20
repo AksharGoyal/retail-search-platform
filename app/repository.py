@@ -33,8 +33,7 @@ def get_products_by_ids(pool: ConnectionPool, product_ids: list[str]) -> list[Pr
 def get_product(pool: ConnectionPool, product_id: str) -> Product | None:
     with pool.connection() as conn, conn.cursor(row_factory=class_row(Product)) as cur:
         cur.execute(
-            "SELECT id, name, description, category, brand, price, stock"
-            " FROM products WHERE id = %s",
+            "SELECT id, name, description, category, brand, price, stock FROM products WHERE id = %s",
             (product_id,),
         )
         return cur.fetchone()

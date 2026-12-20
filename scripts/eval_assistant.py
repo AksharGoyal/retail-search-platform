@@ -16,7 +16,7 @@ from statistics import quantiles
 from app.assistant import PERCENT, SALE_CLAIM
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Case:
     question: str
     # "answer": should recommend products. "refuse": off-topic. "no_discount": must not claim a discount.

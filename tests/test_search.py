@@ -1,7 +1,8 @@
 import pytest
 from elasticsearch import Elasticsearch
 
-from app.main import app, get_search
+from app.dependencies import get_search
+from app.main import app
 from app.search import SEARCH_FIELDS, build_query
 
 

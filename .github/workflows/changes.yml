@@ -1,0 +1,42 @@
+name: Detect code changes
+
+# Reusable: tells the other workflows whether anything besides docs changed.
+# Their jobs then skip on docs-only changes. A skipped job still counts as passed,
+# so docs-only pull requests can merge even when these checks are required.
+on:
+  workflow_call:
+    outputs:
+      code:
+        description: "true unless every changed file is Markdown, under docs/, or LICENSE"
+        value: ${{ jobs.detect.outputs.code }}
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    name: Code or docs only?
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: diff
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.sha }}
+        run: |
+          # If the diff can't be computed (e.g. the first push of a branch), run everything.
+          if ! changed=$(git diff --name-only "$BASE" "$HEAD"); then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Changed files:"; echo "$changed"
+          if echo "$changed" | grep -qvE '(\.md$|^docs/|^LICENSE$)'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi

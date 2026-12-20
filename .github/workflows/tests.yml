@@ -1,22 +1,44 @@
-name: CI
+name: Tests
 
-# Docs-only changes can't break the code, so they skip CI.
-# Anything else (code, tests, Dockerfile, compose, dependencies, this workflow) still runs it.
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "LICENSE"
   pull_request:
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "LICENSE"
+
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the run it replaces.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
+  changes:
+    uses: ./.github/workflows/changes.yml
+
+  pyright:
+    name: Type check (pyright)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Type check
+        run: uv run pyright
+
+  pytest:
+    name: Pytest with Postgres, Redis and Elasticsearch
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -75,34 +97,5 @@ jobs:
           path: ~/.cache/huggingface
           key: hf-all-MiniLM-L6-v2
 
-      - name: Type check
-        run: uv run pyright
-
       - name: Run tests
         run: uv run pytest -v
-
-  docker:
-    runs-on: ubuntu-latest
-    needs: test
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Start stack
-        # The 15-product sample keeps CI fast and independent of the WANDS download.
-        env:
-          CATALOG_SOURCE: sample
-          # CI never calls the assistant, so skip baking its 1 GB model into the image.
-          BAKE_LLM: "false"
-        run: docker compose up --build -d --wait
-
-      - name: Smoke test
-        run: |
-          curl --fail --silent localhost:8000/products/P001
-          test "$(curl --silent -D - -o /dev/null localhost:8000/products/P001 | grep -i '^x-cache:' | tr -d '\r' | awk '{print $2}')" = "HIT"
-          test "$(curl --silent -o /dev/null -w '%{http_code}' localhost:8000/products/NOPE)" = "404"
-          curl --fail --silent 'localhost:8000/search?q=waterproof+boots' | grep -q '"id":"P003"'
-          curl --fail --silent 'localhost:8000/search?q=earphones&mode=semantic' | grep -q '"id":"P008"'
-
-      - name: Stop stack
-        if: always()
-        run: docker compose down

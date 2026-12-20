@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Callable, Iterable, Sequence
+from itertools import batched
 from typing import Any, Literal
 
 from elasticsearch import ApiError, Elasticsearch, TransportError, helpers
@@ -34,7 +35,7 @@ INDEX_MAPPINGS: dict[str, Any] = {
     },
 }
 
-# A name match counts 3×, category and brand 2×, description 1×.
+# A name match counts 3x, category and brand 2x, description 1x.
 SEARCH_FIELDS = ["name^3", "category.text^2", "brand.text^2", "description"]
 
 
@@ -98,8 +99,7 @@ def index_products(
     """Bulk upsert, using the product ID as the document ID so re-indexing never duplicates."""
     count = 0
     # Batches keep memory flat: 43k vectors as Python lists would take ~400 MB at once.
-    for start in range(0, len(products), batch_size):
-        batch = products[start : start + batch_size]
+    for batch in batched(products, batch_size, strict=False):
         # One model call per batch is much faster than embedding products one by one.
         vectors: Sequence[list[float] | None] = (
             embedder.embed([product_text(p) for p in batch]) if embedder else [None] * len(batch)
@@ -189,8 +189,7 @@ def to_results(query: str, mode: SearchMode, response: Any) -> SearchResults:
         mode=mode,
         total=hits["total"]["value"],
         results=[
-            SearchHit(score=hit["_score"], product=Product.model_validate(hit["_source"]))
-            for hit in hits["hits"]
+            SearchHit(score=hit["_score"], product=Product.model_validate(hit["_source"])) for hit in hits["hits"]
         ],
     )
 

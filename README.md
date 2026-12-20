@@ -1,6 +1,6 @@
 # Retail Search Platform
 
-[![CI](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/ci.yml)
+[![Tests](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/tests.yml/badge.svg)](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/tests.yml) [![Lint](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/lint.yml/badge.svg)](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/lint.yml) [![Docker](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/docker.yml/badge.svg)](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/docker.yml)
 
 A product search backend for an online store: a REST API over **43,000 real products**, with keyword, semantic and hybrid search, a **shopping assistant** (RAG with guardrails), caching, auth and rate limiting, and an evaluation on **480 real customer queries**.
 
@@ -14,7 +14,7 @@ A product search backend for an online store: a REST API over **43,000 real prod
 | Search latency (p50) | keyword 4 ms · hybrid 17 ms |
 | Shopping assistant, 24 test questions | **24 of 24**: in-stock picks, no invented discounts, off-topic refused · 0.8 s p50 on a Mac GPU |
 | Product lookup latency (p50) | **0.70 ms**, down from 1.42 ms after profiling |
-| Tests | 149, against real Postgres, Redis and Elasticsearch, run in CI |
+| Tests | 150, against real Postgres, Redis and Elasticsearch, run in CI |
 
 **Data:** [WANDS](https://github.com/wayfair/WANDS), Wayfair's public product search dataset (MIT): real furniture and home products, real queries, human relevance labels. WANDS has no prices or stock, so those are **synthetic** (fixed seed).
 
@@ -165,11 +165,12 @@ Full reasoning for every choice: **[docs/decisions.md](docs/decisions.md)**.
 
 ```bash
 docker compose up -d db redis elasticsearch
-uv run pytest      # 149 tests, ~30 s
+uv run pytest      # 150 tests, ~30 s
 uv run pyright     # type check
+uv run ruff check && uv run ruff format --check   # lint and formatting
 ```
 
-Tests use their own database and index, so they never touch the loaded catalog. CI runs the type check, all tests, and a smoke test of the full Docker stack.
+Tests use their own database and index, so they never touch the loaded catalog. CI has three workflows, run in parallel on every push and pull request: **Lint** (Ruff), **Tests** (pyright + pytest against real services) and **Docker** (full stack smoke test). Docs-only changes skip the work but still report passing checks. Dependabot opens weekly update PRs.
 
 ## More detail
 
@@ -185,18 +186,21 @@ Tests use their own database and index, so they never touch the loaded catalog. 
 
 ```
 app/
-  main.py          HTTP routes
+  main.py          creates the app: startup, shutdown, routers
+  routers/         HTTP routes: products, search, assistant
+  dependencies.py  shared clients (typed) and FastAPI dependencies
   models.py        product schema and validation
   repository.py    SQL queries
   search.py        Elasticsearch: indexing, keyword, semantic, hybrid
-  assistant.py     shopping assistant: prompt, model backends, guardrails
+  assistant.py     shopping assistant: prompt and guardrails
+  llm.py           model backends: local (transformers) or any OpenAI-compatible API
   embeddings.py    local embedding model
   cache.py         Redis cache
   auth.py          API key check
   ratelimit.py     per-client search limit
   loader.py        load a catalog into Postgres and Elasticsearch
   wands.py         download and convert the WANDS dataset
-  config.py, db.py settings and connection pool
+  config.py, db.py, logs.py   settings, connection pool, logging
 scripts/           evaluate.py (search quality), eval_assistant.py, benchmark.py (latency)
 sql/schema.sql     tables and constraints
 data/products.csv  15-product sample used by tests and CI

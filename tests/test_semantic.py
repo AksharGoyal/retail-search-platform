@@ -1,7 +1,8 @@
 import pytest
 
+from app.dependencies import get_embedder
 from app.embeddings import Embedder
-from app.main import app, get_embedder
+from app.main import app
 from app.search import VECTOR_FIELD, build_knn
 from scripts.evaluate import precision_at_k, recall_at_k, reciprocal_rank
 

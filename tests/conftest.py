@@ -4,8 +4,8 @@ from urllib.parse import urlsplit
 
 import psycopg
 import pytest
-from fastapi.testclient import TestClient
 from elasticsearch import Elasticsearch
+from fastapi.testclient import TestClient
 from redis import Redis
 
 from app import search
@@ -13,7 +13,6 @@ from app.config import Settings, get_settings, load_settings
 from app.embeddings import Embedder, load_embedder
 from app.loader import apply_schema, read_products, upsert_products
 from app.main import app
-
 
 TEST_DATABASE = "retail_test"
 TEST_INDEX = "products_test"

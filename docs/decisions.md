@@ -150,6 +150,12 @@ Each entry: what was chosen, why, and what it costs. Grouped by area.
 
 ## Packaging and configuration
 
+**Code layout: routers per area, typed shared clients.** Routes live in `app/routers/` (products, search, assistant); `main.py` only wires them up. Shared clients are one typed `Services` object instead of untyped attributes on `app.state`, so a typo is a type error, not a runtime crash. Model backends (`llm.py`) are separate from the assistant's prompt and guardrails (`assistant.py`).
+
+**Ruff for lint and formatting, enforced in CI.** One fast tool replaces flake8, isort, pyupgrade and black. Rules: pycodestyle, pyflakes, import order, bugbear, pyupgrade, simplify, comprehensions, perf, Ruff's own.
+
+**Logging configured once at startup** (`LOG_LEVEL`). Without it Python drops INFO messages. Log calls pass arguments (`logger.info("%d rows", n)`) instead of f-strings, so formatting only happens when the message is actually emitted.
+
 **Config from environment variables, validated at startup (pydantic-settings).** The same image runs anywhere. `DATABASE_URL` has no default, so a misconfigured deployment fails at startup instead of connecting to the wrong database.
 
 **Docker image: dependencies before code, non-root user, uv cache in a build mount.** Code changes don't reinstall packages. Image size 2.27 GB, mostly PyTorch (~700 MB even CPU-only).

@@ -1,5 +1,6 @@
 import argparse
 import csv
+import logging
 import time
 from collections import Counter
 from pathlib import Path
@@ -13,11 +14,14 @@ from app import search, wands
 from app.cache import create_cache
 from app.config import ROOT, Settings, get_settings
 from app.embeddings import load_embedder
+from app.logs import configure_logging
 from app.models import Product
 
 # Part of the code, not configuration: the schema ships with this version of the app.
 SCHEMA_PATH = ROOT / "sql" / "schema.sql"
 BULK_TIMEOUT_SECONDS = 120
+
+logger = logging.getLogger(__name__)
 
 UPSERT_SQL = """
 INSERT INTO products (id, name, description, category, brand, price, stock)
@@ -107,65 +111,74 @@ def resolve_csv(settings: Settings, override: Path | None) -> Path:
     return settings.catalog_csv
 
 
-def main() -> None:
-    settings = get_settings()
-    parser = argparse.ArgumentParser(description="Validate a product CSV, sync it into Postgres and index it for search.")
-    parser.add_argument("--csv", type=Path, help="CSV file to load (default: from CATALOG_SOURCE)")
-    parser.add_argument("--force", action="store_true", help="reload even if this catalog is already loaded")
-    args = parser.parse_args()
+def sync_postgres(settings: Settings, products: list[Product]) -> tuple[int, list[str]]:
+    """Upsert every product and delete the rest, in one transaction: all of it commits, or none of it."""
+    with psycopg.connect(str(settings.database_url)) as conn:
+        count = upsert_products(conn, products)
+        removed = delete_missing_rows(conn, [p.id for p in products])
+    return count, removed
 
-    path = resolve_csv(settings, args.csv)
+
+def sync_search(settings: Settings, es: Elasticsearch, products: list[Product]) -> None:
+    """Postgres is the source of truth; the search index is a copy rebuilt from it."""
+    embedder = (
+        load_embedder(settings.embedding_model, settings.embedding_device) if settings.semantic_search_enabled else None
+    )
+    search.ensure_index(es, settings.search_index, embedder.dims if embedder else None)
+
+    def progress(done: int) -> None:
+        if done % 5000 < 500 or done == len(products):
+            logger.info("indexed %d/%d", done, len(products))
+
+    indexed = search.index_products(es, settings.search_index, products, embedder, refresh=True, progress=progress)
+    stale = search.delete_missing(es, settings.search_index, {p.id for p in products})
+    model = embedder.model_name if embedder else "no"
+    logger.info("indexed %d products into Elasticsearch with %s vectors, removed %d", indexed, model, stale)
+
+
+def load(settings: Settings, path: Path, es: Elasticsearch | None, force: bool) -> None:
     key = catalog_key(path, settings)
-    es = search.create_client(settings)
-    if es is not None:
-        # Bulk requests with vectors take far longer than a search; the API's short timeout would cut them off.
-        es = es.options(request_timeout=BULK_TIMEOUT_SECONDS)
-
     with psycopg.connect(str(settings.database_url), autocommit=True) as conn:
         apply_schema(conn)
-        if not args.force and already_loaded(conn, es, key, settings.search_index):
-            print(f"{path.name} already loaded, skipping (use --force to reload)")
-            if es is not None:
-                es.close()
+        if not force and already_loaded(conn, es, key, settings.search_index):
+            logger.info("%s already loaded, skipping (use --force to reload)", path.name)
             return
 
     started = time.perf_counter()
     products = read_products(path)
-    ids = [p.id for p in products]
-    # One transaction: commits on success, rolls back everything on any error.
-    with psycopg.connect(str(settings.database_url)) as conn:
-        count = upsert_products(conn, products)
-        removed = delete_missing_rows(conn, ids)
-
+    count, removed = sync_postgres(settings, products)
     # After commit: drop cached copies so readers don't see pre-load prices until TTL expiry.
     cache = create_cache(settings)
-    cache.delete([*ids, *removed])
+    cache.delete([*(p.id for p in products), *removed])
     cache.close()
-    print(f"Loaded {count} products into Postgres, removed {len(removed)} no longer in {path.name}")
+    logger.info("loaded %d products into Postgres, removed %d no longer in %s", count, len(removed), path.name)
 
-    # Postgres is the source of truth; the search index is a copy rebuilt from it.
     if es is not None:
-        embedder = (
-            load_embedder(settings.embedding_model, settings.embedding_device)
-            if settings.semantic_search_enabled
-            else None
-        )
-        search.ensure_index(es, settings.search_index, embedder.dims if embedder else None)
-
-        def progress(done: int) -> None:
-            if done % 5000 < 500 or done == len(products):
-                print(f"  indexed {done}/{len(products)}", flush=True)
-
-        indexed = search.index_products(es, settings.search_index, products, embedder, refresh=True, progress=progress)
-        stale = search.delete_missing(es, settings.search_index, set(ids))
-        es.close()
-        vectors = f" with {embedder.model_name} vectors" if embedder else ""
-        print(f"Indexed {indexed} products into Elasticsearch{vectors}, removed {stale}")
-
+        sync_search(settings, es, products)
     # Recorded last: a load that fails halfway is retried in full next time.
     with psycopg.connect(str(settings.database_url), autocommit=True) as conn:
         record_load(conn, key, count)
-    print(f"Done in {time.perf_counter() - started:.1f} s")
+    logger.info("done in %.1f s", time.perf_counter() - started)
+
+
+def main() -> None:
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    parser = argparse.ArgumentParser(
+        description="Validate a product CSV, sync it into Postgres and index it for search."
+    )
+    parser.add_argument("--csv", type=Path, help="CSV file to load (default: from CATALOG_SOURCE)")
+    parser.add_argument("--force", action="store_true", help="reload even if this catalog is already loaded")
+    args = parser.parse_args()
+
+    es = search.create_client(settings)
+    try:
+        # Bulk requests with vectors take far longer than a search; the API's short timeout would cut them off.
+        bulk_es = es.options(request_timeout=BULK_TIMEOUT_SECONDS) if es is not None else None
+        load(settings, resolve_csv(settings, args.csv), bulk_es, args.force)
+    finally:
+        if es is not None:
+            es.close()
 
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
 from redis import Redis
 
 from app.cache import ProductCache, product_key
-from app.main import app, get_cache
+from app.dependencies import get_cache
+from app.main import app
 
 
 def test_first_read_misses_then_hits(client, redis_client):
@@ -46,9 +47,7 @@ def test_missing_product_is_not_cached(client, redis_client):
 
 
 def test_redis_down_falls_back_to_postgres(client):
-    unreachable = Redis.from_url(
-        "redis://localhost:1", socket_timeout=0.1, socket_connect_timeout=0.1
-    )
+    unreachable = Redis.from_url("redis://localhost:1", socket_timeout=0.1, socket_connect_timeout=0.1)
     app.dependency_overrides[get_cache] = lambda: ProductCache(unreachable, ttl_seconds=300)
 
     read = client.get("/products/P001")

@@ -3,9 +3,11 @@ import json
 import pytest
 
 from app import assistant
-from app.assistant import LLMError, LocalLLM, OpenAICompatibleLLM, check_answer, create_llm, parse_reply, recommend
+from app.assistant import check_answer, parse_reply, recommend
 from app.config import Settings
-from app.main import app, get_assistant_limiter, get_llm
+from app.dependencies import get_assistant_limiter, get_llm
+from app.llm import LLMError, LocalLLM, OpenAICompatibleLLM, create_llm
+from app.main import app
 from app.models import Product
 from app.ratelimit import RateLimiter
 
@@ -292,3 +294,11 @@ def test_copied_example_or_bare_name_is_rebuilt(text):
 
     assert result.answer == "The best fit is the Mug (Cat, $12.50, in stock)."
     assert result.guardrails == ["templated_answer"]
+
+
+def test_id_check_matches_whole_ids_only():
+    # "A1" must not match inside "A10" (part of the product's name here).
+    mug = Product(id="A1", name="A10 Mug", description="", category="Cat", brand="", price=12.5, stock=5)
+    text = "The A10 Mug is sturdy ceramic and holds a large coffee."
+
+    assert recommend(FakeLLM(text, ["A1"]), "a big mug", [mug]).answer == text

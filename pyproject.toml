@@ -34,6 +34,7 @@ dev = [
     "httpx2>=2.18.1",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
+    "ruff>=0.17.8",
 ]
 
 [tool.pyright]
@@ -42,3 +43,11 @@ venvPath = "."
 venv = ".venv"
 pythonVersion = "3.13"
 typeCheckingMode = "standard"
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, imports, bugbear, pyupgrade, simplify, comprehensions, perf, ruff-specific
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "C4", "PERF", "RUF"]

@@ -1,0 +1,50 @@
+name: Docker
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the run it replaces.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+
+  compose-smoke-test:
+    name: Compose stack smoke test
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and start the stack
+        env:
+          # The 15-product sample keeps CI fast and independent of the WANDS download.
+          CATALOG_SOURCE: sample
+          # CI never calls the assistant, so skip baking its 1 GB model into the image.
+          BAKE_LLM: "false"
+        run: docker compose up --build -d --wait
+
+      - name: Smoke test the API
+        run: |
+          curl --fail --silent localhost:8000/products/P001
+          test "$(curl --silent -D - -o /dev/null localhost:8000/products/P001 | grep -i '^x-cache:' | tr -d '\r' | awk '{print $2}')" = "HIT"
+          test "$(curl --silent -o /dev/null -w '%{http_code}' localhost:8000/products/NOPE)" = "404"
+          curl --fail --silent 'localhost:8000/search?q=waterproof+boots' | grep -q '"id":"P003"'
+          curl --fail --silent 'localhost:8000/search?q=earphones&mode=semantic' | grep -q '"id":"P008"'
+
+      - name: Show logs if something failed
+        if: failure()
+        run: docker compose logs --tail 100
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down
