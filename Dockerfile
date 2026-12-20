@@ -25,7 +25,8 @@ COPY app ./app
 COPY data ./data
 COPY sql ./sql
 
-RUN useradd --create-home appuser
+RUN useradd --create-home appuser \
+    && mkdir -p /app/data/wands && chown appuser /app/data/wands
 USER appuser
 
 EXPOSE 8000

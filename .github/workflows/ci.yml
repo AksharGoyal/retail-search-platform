@@ -78,6 +78,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Start stack
+        # The 15-product sample keeps CI fast and independent of the WANDS download.
+        env:
+          CATALOG_SOURCE: sample
         run: docker compose up --build -d --wait
 
       - name: Smoke test

@@ -4,6 +4,8 @@ x-app-env: &app-env
   REDIS_URL: redis://redis:6379/0
   CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-300}
   ELASTICSEARCH_URL: http://elasticsearch:9200
+  # wands: 43k real products, fetched on the first run. sample: the 15-product test catalog.
+  CATALOG_SOURCE: ${CATALOG_SOURCE:-wands}
 
 services:
   db:
@@ -55,6 +57,9 @@ services:
     build: .
     command: ["python", "-m", "app.loader"]
     environment: *app-env
+    volumes:
+      # Fetched WANDS files persist here, so restarts don't download them again.
+      - wands-data:/app/data/wands
     depends_on:
       db:
         condition: service_healthy
@@ -75,7 +80,7 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/products')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/products?limit=1')"]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -83,3 +88,4 @@ services:
 volumes:
   postgres-data:
   es-data:
+  wands-data:
