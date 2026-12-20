@@ -1,9 +1,19 @@
 name: CI
 
+# Docs-only changes can't break the code, so they skip CI.
+# Anything else (code, tests, Dockerfile, compose, dependencies, this workflow) still runs it.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
 
 jobs:
   test:
