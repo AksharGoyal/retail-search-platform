@@ -6,6 +6,7 @@ Each entry: what was chosen, why, and what it costs. Grouped by area.
 - [Storage](#storage)
 - [Caching](#caching)
 - [Search](#search)
+- [Shopping assistant](#shopping-assistant)
 - [Security](#security)
 - [Packaging and configuration](#packaging-and-configuration)
 - [Hosting](#hosting)
@@ -116,6 +117,26 @@ Each entry: what was chosen, why, and what it costs. Grouped by area.
 **Search fails with 503, no Postgres fallback.** A `LIKE '%boots%'` fallback would behave differently from normal search, which is more confusing than a clear "temporarily unavailable". If only the model fails to load, keyword search keeps working.
 
 **One shard, no replicas.** Right for one local node. Production would add replicas and size shards by data volume.
+
+## Shopping assistant
+
+**Facts are enforced in code, not trusted to the prompt.**
+- Why: a model can ignore instructions. Prices and stock in the response come from Postgres; sentences with a wrong price or a discount claim are removed; IDs the model wasn't shown are dropped.
+- Cost: regexes catch the common patterns ("$9.99", "20% off", "on sale"), not every possible wording.
+
+**Off-topic questions are refused before calling the model.**
+- Why: cheaper and more reliable than asking the model to refuse. Calibrated on the 43k catalog: cosine 0.45, or every word in a product name (for brand names the model doesn't understand).
+- Cost: 7 of 480 real queries are refused, mostly brand names not present in any product name.
+
+**Retrieve in-stock products only.** The assistant shouldn't recommend something the shopper can't buy. Asking about out-of-stock items isn't supported.
+
+**A free local 0.5B model, with answers rebuilt from the database when they're poor.**
+- Why: no account, no cost, offline. Hugging Face's hosted API needs paid credits; Ollama was too heavy to install.
+- Cost: the model picks well but writes poorly, so most answers are template text. It's slow on CPU in Docker (~48 s), fast on a Mac GPU (~1 s). A larger or hosted model is one setting away (`LLM_PROVIDER=api`).
+
+**The model is baked into the image, except in CI.** Containers never download at runtime. CI never calls the assistant, so it skips the 1 GB download (`BAKE_LLM=false`). Image: 4.05 GB.
+
+**Its own rate limit (10 per minute) and one generation at a time.** The model is the most expensive thing in the API; parallel generations would only compete for the same CPU or GPU.
 
 ## Security
 
