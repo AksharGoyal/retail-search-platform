@@ -112,4 +112,15 @@ uv run pytest
 | Assistant (fake model) | reply parsing, wrong prices and discount claims removed, unknown and out-of-stock products dropped, poor text rebuilt, copied example rejected, off-topic refused without calling the model, live database prices, 503 when the model fails, rate limit, never calls a real model |
 | Configuration | `DATABASE_URL` required, bad URLs and pool sizes rejected |
 
-**CI** (GitHub Actions), one workflow with three jobs: `lint` (Ruff lint + format check) and `test` (pyright + the full suite against service containers) run in parallel, then `docker` starts the whole Compose stack and smoke-tests it. Docs-only changes skip CI. **Dependabot** opens weekly PRs for Python packages, GitHub Actions and the Docker base image.
+**CI** (GitHub Actions, `.github/workflows/`), three workflows that run in parallel:
+
+| Workflow | Jobs | What it checks |
+|---|---|---|
+| `lint.yml` (Lint) | `ruff` | Ruff lint rules and formatting |
+| `tests.yml` (Tests) | `pyright`, `pytest` | Types, and the full suite against Postgres, Redis and Elasticsearch service containers |
+| `docker.yml` (Docker) | `compose-smoke-test` | Builds the image, starts the whole Compose stack, checks a cache hit, a keyword search and a semantic search |
+| `changes.yml` | `detect` | Reusable: decides whether anything besides docs changed |
+
+On docs-only changes (Markdown, `docs/`, `LICENSE`) every job is skipped, and a skipped job counts as passed, so these checks can be required on `main` without blocking docs PRs. Each workflow runs with read-only permissions, and a newer push cancels the run it replaces.
+
+**Dependabot** opens weekly PRs for Python packages, GitHub Actions and the Docker base image.

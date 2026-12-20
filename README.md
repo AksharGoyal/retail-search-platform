@@ -1,6 +1,6 @@
 # Retail Search Platform
 
-[![CI](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/ci.yml)
+[![Tests](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/tests.yml/badge.svg)](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/tests.yml) [![Lint](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/lint.yml/badge.svg)](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/lint.yml) [![Docker](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/docker.yml/badge.svg)](https://github.com/AksharGoyal/retail-search-platform/actions/workflows/docker.yml)
 
 A product search backend for an online store: a REST API over **43,000 real products**, with keyword, semantic and hybrid search, a **shopping assistant** (RAG with guardrails), caching, auth and rate limiting, and an evaluation on **480 real customer queries**.
 
@@ -170,7 +170,7 @@ uv run pyright     # type check
 uv run ruff check && uv run ruff format --check   # lint and formatting
 ```
 
-Tests use their own database and index, so they never touch the loaded catalog. CI runs lint and formatting (Ruff), the type check, all tests, and a smoke test of the full Docker stack. Dependabot opens weekly update PRs.
+Tests use their own database and index, so they never touch the loaded catalog. CI has three workflows, run in parallel on every push and pull request: **Lint** (Ruff), **Tests** (pyright + pytest against real services) and **Docker** (full stack smoke test). Docs-only changes skip the work but still report passing checks. Dependabot opens weekly update PRs.
 
 ## More detail
 
