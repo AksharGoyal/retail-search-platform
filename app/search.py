@@ -228,6 +228,20 @@ def semantic_search(
     return to_results(query, "semantic", response)
 
 
+def has_name_match(client: Elasticsearch, index: str, query: str) -> bool:
+    """True if some product name contains every word of the query (after stemming and stop words).
+
+    Catches brand and model names ("delta trinsic") that a sentence model barely understands.
+    """
+    response = client.search(
+        index=index,
+        query={"match": {"name": {"query": query, "operator": "and"}}},
+        size=0,
+        terminate_after=1,
+    )
+    return response["hits"]["total"]["value"] > 0
+
+
 def rrf(rankings: Iterable[Sequence[str]], k: int) -> list[tuple[str, float]]:
     """Reciprocal rank fusion: sum 1/(k + rank) per ID. Uses ranks only, so BM25 and cosine scales never mix."""
     scores: dict[str, float] = {}

@@ -57,7 +57,10 @@ services:
 
   loader:
     image: retail-search-platform
-    build: .
+    build:
+      context: .
+      args:
+        BAKE_LLM: ${BAKE_LLM:-true}
     command: ["python", "-m", "app.loader"]
     environment: *app-env
     volumes:
@@ -73,8 +76,18 @@ services:
 
   api:
     image: retail-search-platform
-    build: .
-    environment: *app-env
+    build:
+      context: .
+      args:
+        BAKE_LLM: ${BAKE_LLM:-true}
+    environment:
+      <<: *app-env
+      # Shopping assistant model. local: runs in the container on CPU (free). api: a hosted model.
+      LLM_PROVIDER: ${LLM_PROVIDER:-local}
+      # LLM_API_KEY comes from your shell or a local env file, never committed.
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://router.huggingface.co/v1}
+      LLM_MODEL: ${LLM_MODEL:-google/gemma-3-12b-it}
+      LLM_API_KEY: ${LLM_API_KEY:-}
     ports:
       - "${API_PORT:-8000}:8000"
     depends_on:

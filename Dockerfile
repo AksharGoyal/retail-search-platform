@@ -19,6 +19,13 @@ ARG EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
 ENV EMBEDDING_MODEL=${EMBEDDING_MODEL} \
     HF_HOME=/opt/huggingface
 RUN python -c "import os; from sentence_transformers import SentenceTransformer; SentenceTransformer(os.environ['EMBEDDING_MODEL'])"
+# The assistant's local model (~1 GB). BAKE_LLM=false skips it, e.g. in CI, which never calls the assistant.
+ARG BAKE_LLM=true
+ARG LLM_LOCAL_MODEL=Qwen/Qwen2.5-0.5B-Instruct
+ENV LLM_LOCAL_MODEL=${LLM_LOCAL_MODEL}
+RUN if [ "$BAKE_LLM" = "true" ]; then \
+      python -c "import os; from huggingface_hub import snapshot_download; snapshot_download(os.environ['LLM_LOCAL_MODEL'], allow_patterns=['*.json', '*.safetensors', '*.txt'])"; \
+    fi
 ENV HF_HUB_OFFLINE=1
 
 COPY app ./app

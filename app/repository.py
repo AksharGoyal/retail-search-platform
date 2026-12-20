@@ -19,6 +19,17 @@ def get_products_page(pool: ConnectionPool, after: str | None, limit: int) -> li
         return cur.fetchall()
 
 
+def get_products_by_ids(pool: ConnectionPool, product_ids: list[str]) -> list[Product]:
+    """Current rows for these IDs, in the order given; IDs not in the database are skipped."""
+    with pool.connection() as conn, conn.cursor(row_factory=class_row(Product)) as cur:
+        cur.execute(
+            "SELECT id, name, description, category, brand, price, stock FROM products WHERE id = ANY(%s)",
+            (product_ids,),
+        )
+        found = {p.id: p for p in cur.fetchall()}
+    return [found[i] for i in product_ids if i in found]
+
+
 def get_product(pool: ConnectionPool, product_id: str) -> Product | None:
     with pool.connection() as conn, conn.cursor(row_factory=class_row(Product)) as cur:
         cur.execute(
