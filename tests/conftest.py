@@ -8,6 +8,7 @@ from redis import Redis
 
 from app import search
 from app.config import Settings, get_settings
+from app.embeddings import Embedder, load_embedder
 from app.loader import apply_schema, read_products, upsert_products
 from app.main import app
 
@@ -38,22 +39,34 @@ def redis_client(settings: Settings) -> Iterator[Redis]:
 
 
 @pytest.fixture(scope="session")
-def es_session() -> Iterator[Elasticsearch]:
+def embedder() -> Embedder | None:
+    """Loaded once per run; the app's lifespan reuses the same cached model."""
+    settings = get_settings()
+    if not settings.semantic_search_enabled:
+        return None
+    return load_embedder(settings.embedding_model, settings.embedding_device)
+
+
+@pytest.fixture(scope="session")
+def es_session(embedder: Embedder | None) -> Iterator[Elasticsearch]:
     """Recreate the index once per test run: creating one takes about a second."""
     settings = get_settings()
     if settings.elasticsearch_url is None:
         pytest.skip("ELASTICSEARCH_URL not set")
     es = Elasticsearch(str(settings.elasticsearch_url))
     es.options(ignore_status=404).indices.delete(index=settings.search_index)
-    search.ensure_index(es, settings.search_index)
+    search.ensure_index(es, settings.search_index, embedder.dims if embedder else None)
     yield es
     es.close()
 
 
 @pytest.fixture
-def search_index(es_session: Elasticsearch, settings: Settings, db: psycopg.Connection) -> Elasticsearch:
+def search_index(
+    es_session: Elasticsearch, embedder: Embedder | None, settings: Settings, db: psycopg.Connection
+) -> Elasticsearch:
     """Re-index the catalog before each test, overwriting any changes; searchable immediately."""
-    search.index_products(es_session, settings.search_index, read_products(settings.catalog_csv), refresh=True)
+    products = read_products(settings.catalog_csv)
+    search.index_products(es_session, settings.search_index, products, embedder, refresh=True)
     return es_session
 
 

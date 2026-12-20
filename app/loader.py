@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from app import search
 from app.cache import create_cache
 from app.config import ROOT, get_settings
+from app.embeddings import load_embedder
 from app.models import Product
 
 # Part of the code, not configuration: the schema ships with this version of the app.
@@ -86,10 +87,16 @@ def main() -> None:
     # Postgres is the source of truth; the search index is a copy rebuilt from it.
     es = search.create_client(settings)
     if es is not None:
-        search.ensure_index(es, settings.search_index)
-        indexed = search.index_products(es, settings.search_index, products, refresh=True)
+        embedder = (
+            load_embedder(settings.embedding_model, settings.embedding_device)
+            if settings.semantic_search_enabled
+            else None
+        )
+        search.ensure_index(es, settings.search_index, embedder.dims if embedder else None)
+        indexed = search.index_products(es, settings.search_index, products, embedder, refresh=True)
         es.close()
-        print(f"Indexed {indexed} products into Elasticsearch")
+        vectors = f" with {embedder.model_name} vectors" if embedder else ""
+        print(f"Indexed {indexed} products into Elasticsearch{vectors}")
 
 
 if __name__ == "__main__":

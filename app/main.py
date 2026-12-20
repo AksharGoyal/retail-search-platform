@@ -11,6 +11,7 @@ from app import repository, search
 from app.cache import ProductCache, create_cache
 from app.config import Settings, get_settings
 from app.db import create_pool
+from app.embeddings import Embedder, load_embedder
 from app.models import Product, ProductUpdate
 
 logger = logging.getLogger(__name__)
@@ -24,11 +25,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.pool = pool
     app.state.cache = create_cache(settings)
     app.state.search = search.create_client(settings)
+    app.state.embedder = start_embedder(settings) if app.state.search is not None else None
     yield
     if app.state.search is not None:
         app.state.search.close()
     app.state.cache.close()
     pool.close()
+
+
+def start_embedder(settings: Settings) -> Embedder | None:
+    if not settings.semantic_search_enabled:
+        return None
+    try:
+        return load_embedder(settings.embedding_model, settings.embedding_device)
+    except Exception:
+        # Keyword search still works without the model; semantic and hybrid return 503.
+        logger.exception("could not load embedding model %s", settings.embedding_model)
+        return None
 
 
 app = FastAPI(title="Retail Search Platform", lifespan=lifespan)
@@ -47,6 +60,10 @@ async def get_search(request: Request) -> Elasticsearch | None:
     return request.app.state.search
 
 
+async def get_embedder(request: Request) -> Embedder | None:
+    return request.app.state.embedder
+
+
 async def get_app_settings() -> Settings:
     return get_settings()
 
@@ -54,6 +71,7 @@ async def get_app_settings() -> Settings:
 Pool = Annotated[ConnectionPool, Depends(get_pool)]
 Cache = Annotated[ProductCache, Depends(get_cache)]
 SearchClient = Annotated[Elasticsearch | None, Depends(get_search)]
+EmbedderDep = Annotated[Embedder | None, Depends(get_embedder)]
 AppSettings = Annotated[Settings, Depends(get_app_settings)]
 
 NOT_FOUND: dict[int | str, dict[str, Any]] = {404: {"description": "Product not found"}}
@@ -85,7 +103,13 @@ def read_product(product_id: str, pool: Pool, cache: Cache, response: Response) 
 
 @app.patch("/products/{product_id}", responses=NOT_FOUND)
 def update_product(
-    product_id: str, update: ProductUpdate, pool: Pool, cache: Cache, es: SearchClient, settings: AppSettings
+    product_id: str,
+    update: ProductUpdate,
+    pool: Pool,
+    cache: Cache,
+    es: SearchClient,
+    embedder: EmbedderDep,
+    settings: AppSettings,
 ) -> Product:
     product = repository.update_product(pool, product_id, update)
     if product is None:
@@ -94,7 +118,7 @@ def update_product(
     cache.delete([product_id])
     if es is not None:
         try:
-            search.index_product(es, settings.search_index, product)
+            search.index_product(es, settings.search_index, product, embedder)
         except search.SearchError:
             # Postgres already has the change; search shows the old values until the next full re-index.
             logger.exception("search index update failed for %s", product_id)
@@ -107,8 +131,13 @@ SEARCH_UNAVAILABLE: dict[int | str, dict[str, Any]] = {503: {"description": "Sea
 @app.get("/search", responses=SEARCH_UNAVAILABLE)
 def search_products(
     es: SearchClient,
+    embedder: EmbedderDep,
     settings: AppSettings,
     q: Annotated[str, Query(min_length=1, max_length=200, description="Search text")],
+    mode: Annotated[
+        search.SearchMode,
+        Query(description="keyword: BM25 on words. semantic: nearest vectors by meaning. hybrid: both, fused by rank."),
+    ] = "keyword",
     category: Annotated[str | None, Query(description="Exact category, e.g. Footwear")] = None,
     in_stock: Annotated[bool, Query(description="Only products with stock > 0")] = False,
     size: Annotated[int, Query(ge=1, le=50)] = 10,
@@ -118,8 +147,28 @@ def search_products(
         raise HTTPException(status_code=422, detail="q must contain non-whitespace text")
     if es is None:
         raise HTTPException(status_code=503, detail="Search is not configured")
+    index = settings.search_index
     try:
-        return search.search_products(es, settings.search_index, query, category, in_stock, size)
+        if mode == "keyword":
+            return search.search_products(es, index, query, category, in_stock, size)
+        if embedder is None:
+            raise HTTPException(status_code=503, detail="Semantic search is not available")
+        if mode == "semantic":
+            return search.semantic_search(
+                es, index, embedder, query, category, in_stock, size, settings.semantic_min_similarity
+            )
+        return search.hybrid_search(
+            es,
+            index,
+            embedder,
+            query,
+            category,
+            in_stock,
+            size,
+            settings.semantic_min_similarity,
+            settings.hybrid_candidates,
+            settings.rrf_k,
+        )
     except search.SearchError:
-        logger.exception("search failed for %r", query)
+        logger.exception("%s search failed for %r", mode, query)
         raise HTTPException(status_code=503, detail="Search is temporarily unavailable") from None
