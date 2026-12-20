@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, HttpUrl, PostgresDsn, RedisDsn, model_validator
+from pydantic import Field, HttpUrl, PostgresDsn, RedisDsn, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     # Hybrid: candidates taken from each ranker before fusing, and the RRF damping constant.
     hybrid_candidates: int = Field(default=50, ge=1, le=1000)
     rrf_k: int = Field(default=60, ge=1)
+
+    # Required in the X-API-Key header to change products. Unset: every write is refused.
+    admin_api_key: SecretStr | None = None
+    # Searches allowed per client IP per minute, counted in Redis. 0 disables the limit.
+    search_rate_limit_per_minute: int = Field(default=60, ge=0)
 
     @model_validator(mode="after")
     def check_pool_sizes(self) -> "Settings":
