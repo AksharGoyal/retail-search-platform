@@ -12,7 +12,7 @@ from app.cache import ProductCache, create_cache
 from app.config import Settings, get_settings
 from app.db import create_pool
 from app.embeddings import Embedder, load_embedder
-from app.models import Product, ProductUpdate
+from app.models import Product, ProductPage, ProductUpdate
 
 logger = logging.getLogger(__name__)
 
@@ -82,8 +82,15 @@ def not_found(product_id: str) -> HTTPException:
 
 
 @app.get("/products")
-def list_products(pool: Pool) -> list[Product]:
-    return repository.get_all_products(pool)
+def list_products(
+    pool: Pool,
+    after: Annotated[str | None, Query(description="Return products with an ID after this one")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> ProductPage:
+    # Fetch one extra row to know whether another page exists, without a separate COUNT.
+    rows = repository.get_products_page(pool, after, limit + 1)
+    items = rows[:limit]
+    return ProductPage(items=items, next_after=items[-1].id if len(rows) > limit else None)
 
 
 @app.get("/products/{product_id}", response_model=Product, responses=NOT_FOUND)

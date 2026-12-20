@@ -4,11 +4,17 @@ from psycopg_pool import ConnectionPool
 from app.models import Product, ProductUpdate
 
 
-def get_all_products(pool: ConnectionPool) -> list[Product]:
+def get_products_page(pool: ConnectionPool, after: str | None, limit: int) -> list[Product]:
+    """Keyset pagination: rows after the last ID seen, using the primary key index.
+
+    OFFSET would make Postgres read and skip every earlier row, so deep pages get slower; this doesn't.
+    """
     with pool.connection() as conn, conn.cursor(row_factory=class_row(Product)) as cur:
         cur.execute(
             "SELECT id, name, description, category, brand, price, stock"
-            " FROM products ORDER BY id"
+            " FROM products WHERE %(after)s::text IS NULL OR id > %(after)s"
+            " ORDER BY id LIMIT %(limit)s",
+            {"after": after, "limit": limit},
         )
         return cur.fetchall()
 

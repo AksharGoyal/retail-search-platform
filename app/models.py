@@ -24,3 +24,9 @@ class ProductUpdate(BaseModel):
         if self.price is None and self.stock is None:
             raise ValueError("Provide price, stock, or both")
         return self
+
+
+class ProductPage(BaseModel):
+    items: list[Product]
+    # Pass as ?after= to get the next page; null on the last page.
+    next_after: str | None
