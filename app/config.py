@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, HttpUrl, PostgresDsn, RedisDsn, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -16,7 +17,10 @@ class Settings(BaseSettings):
     db_pool_min_size: int = Field(default=1, ge=1)
     db_pool_max_size: int = Field(default=5, ge=1)
     db_pool_timeout_seconds: float = Field(default=10.0, gt=0)
+    # sample: the 15-product CSV used by tests and CI. wands: 43k real products, fetched on first load.
+    catalog_source: Literal["sample", "wands"] = "sample"
     catalog_csv: Path = ROOT / "data" / "products.csv"
+    wands_dir: Path = ROOT / "data" / "wands"
 
     # Unset disables caching: every read goes to Postgres.
     redis_url: RedisDsn | None = None

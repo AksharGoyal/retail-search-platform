@@ -1,5 +1,5 @@
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Literal
 
 from elasticsearch import ApiError, Elasticsearch, TransportError, helpers
@@ -92,19 +92,48 @@ def index_products(
     products: Sequence[Product],
     embedder: Embedder | None = None,
     refresh: bool = False,
+    batch_size: int = 500,
+    progress: Callable[[int], None] | None = None,
 ) -> int:
     """Bulk upsert, using the product ID as the document ID so re-indexing never duplicates."""
-    # One batched model call is much faster than embedding products one by one.
-    vectors: Sequence[list[float] | None] = (
-        embedder.embed([product_text(p) for p in products]) if embedder else [None] * len(products)
-    )
-    actions = (
-        {"_op_type": "index", "_index": index, "_id": p.id, "_source": to_document(p, v)}
-        for p, v in zip(products, vectors, strict=True)
-    )
-    # refresh=True makes documents searchable immediately; fine for small batches, costly for huge ones.
-    count, _ = helpers.bulk(client, actions, refresh=refresh)
+    count = 0
+    # Batches keep memory flat: 43k vectors as Python lists would take ~400 MB at once.
+    for start in range(0, len(products), batch_size):
+        batch = products[start : start + batch_size]
+        # One model call per batch is much faster than embedding products one by one.
+        vectors: Sequence[list[float] | None] = (
+            embedder.embed([product_text(p) for p in batch]) if embedder else [None] * len(batch)
+        )
+        actions = (
+            {"_op_type": "index", "_index": index, "_id": p.id, "_source": to_document(p, v)}
+            for p, v in zip(batch, vectors, strict=True)
+        )
+        indexed, _ = helpers.bulk(client, actions)
+        count += indexed
+        if progress is not None:
+            progress(count)
+    # refresh makes documents searchable now instead of within ~1 s; done once, not per batch.
+    if refresh:
+        client.indices.refresh(index=index)
     return count
+
+
+def count_documents(client: Elasticsearch, index: str) -> int:
+    if not client.indices.exists(index=index):
+        return 0
+    return int(client.count(index=index)["count"])
+
+
+def delete_missing(client: Elasticsearch, index: str, keep_ids: set[str]) -> int:
+    """Remove documents whose product is no longer in the catalog."""
+    stale = [
+        hit["_id"]
+        for hit in helpers.scan(client, index=index, query={"query": {"match_all": {}}}, _source=False)
+        if hit["_id"] not in keep_ids
+    ]
+    if stale:
+        helpers.bulk(client, ({"_op_type": "delete", "_index": index, "_id": i} for i in stale))
+    return len(stale)
 
 
 def index_product(client: Elasticsearch, index: str, product: Product, embedder: Embedder | None = None) -> None:

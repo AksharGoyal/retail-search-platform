@@ -4,12 +4,14 @@
 
 A product search backend for an online store, built step by step: a REST API over a product catalog, then a database, caching, keyword and vector search, and an AI shopping assistant.
 
-All product data is synthetic.
+The catalog is **[WANDS](https://github.com/wayfair/WANDS)**, Wayfair's public product search dataset (MIT license): 42,994 real furniture and home products, plus 480 real customer queries with 233,448 human relevance labels used for evaluation. WANDS has no prices, stock or brands, so price and stock are **synthetic** (generated from a fixed seed) and brand is empty. Tests and CI use a 15-product synthetic sample catalog instead.
 
 ## Architecture
 
 ```
-data/products.csv ──► loader (validate + upsert) ──► Postgres  (source of truth)
+WANDS (fetched once, SHA-256 checked) ──► convert ──► catalog CSV
+                                                        │
+                              loader (validate, skip if unchanged, sync) ──► Postgres  (source of truth)
                               ├─ invalidate ──► Redis
                               └─ embed + bulk index ──► Elasticsearch  (text + 384-d vectors)
 
@@ -26,7 +28,7 @@ client ──► FastAPI ── GET /products/{id} ──► Redis, on miss Post
 docker compose up --build
 ```
 
-This starts Postgres, Redis and Elasticsearch, runs the loader once to load and index the catalog, then starts the API after the load succeeds. Elasticsearch needs about 1 GB of memory available to Docker. The image includes the embedding model, so containers never download it at runtime.
+This starts Postgres, Redis and Elasticsearch, runs the loader to load and index the catalog, then starts the API after the load succeeds. The first run fetches WANDS (~96 MB, kept in a Docker volume) and embeds all 43k products, which takes a while on CPU (see [Loading data](#loading-data)). Later runs see the same catalog is already loaded and skip straight to the API. `CATALOG_SOURCE=sample docker compose up --build` uses the 15-product sample instead. Elasticsearch needs about 1 GB of memory available to Docker. The image includes the embedding model, so containers never download it at runtime.
 
 Open http://localhost:8000/docs for interactive API docs.
 
@@ -40,7 +42,7 @@ echo 'DATABASE_URL=postgresql://retail:retail@localhost:5432/retail' > .env
 echo 'REDIS_URL=redis://localhost:6379/0' >> .env
 echo 'ELASTICSEARCH_URL=http://localhost:9200' >> .env
 docker compose up -d db redis elasticsearch
-uv run python -m app.loader
+CATALOG_SOURCE=wands uv run python -m app.loader   # or leave it out for the 15-product sample
 uv run uvicorn app.main:app --reload
 ```
 
@@ -54,7 +56,9 @@ Settings are read from environment variables, or from a local `.env` file, which
 | `DB_POOL_MIN_SIZE` | `1` | Connections kept open |
 | `DB_POOL_MAX_SIZE` | `5` | Upper limit on connections |
 | `DB_POOL_TIMEOUT_SECONDS` | `10` | How long to wait for a connection |
-| `CATALOG_CSV` | `data/products.csv` | Default file for the loader |
+| `CATALOG_SOURCE` | `sample` (`wands` in Compose) | `wands`: 43k real products, fetched on first load. `sample`: the 15-product test catalog |
+| `CATALOG_CSV` | `data/products.csv` | The sample catalog file |
+| `WANDS_DIR` | `data/wands` | Where fetched WANDS files and the converted catalog are kept (git-ignored) |
 | `REDIS_URL` | unset | Redis for caching. Unset disables the cache |
 | `CACHE_TTL_SECONDS` | `300` | How long a cached product lives |
 | `REDIS_TIMEOUT_SECONDS` | `0.2` | Give up on Redis and fall back to Postgres after this |
@@ -72,20 +76,36 @@ Docker Compose builds `DATABASE_URL` from `POSTGRES_USER`, `POSTGRES_PASSWORD` a
 
 ## Loading data
 
-`data/products.csv` is the source feed. To reload after editing it:
-
 ```bash
-docker compose run --rm loader
+docker compose run --rm loader            # reload if the catalog changed
+docker compose run --rm loader --force    # reload even if it didn't
 ```
 
-To load a different file locally: `uv run python -m app.loader --csv path/to/file.csv`.
+Locally: `uv run python -m app.loader [--csv path/to/file.csv] [--force]`.
 
-The loader:
-1. Validates every row with the `Product` model and reports **all** bad rows at once, with line numbers.
-2. Rejects duplicate IDs.
-3. Upserts every row in a single transaction, so either the whole file loads or nothing changes.
+With `CATALOG_SOURCE=wands`, [`app/wands.py`](app/wands.py) first:
+1. Fetches `product.csv`, `query.csv` and `label.csv` from a **pinned WANDS commit**, unless a cached copy with the right SHA-256 hash exists. A download is checked before it replaces anything, so a corrupt or changed file fails loudly.
+2. Converts products to this app's schema: ID `W<product_id>`, the first product class as category (else the last level of the category path), the description plus color and style features, generated price and stock, empty brand. Prices follow a log-normal spread (median about $150); about 10% of products are out of stock.
 
-Running it again is safe: rows are updated in place, never duplicated. After the Postgres commit, it deletes the cached copies of every loaded product, so changed prices show up immediately, then embeds every product (name, category and description, in one batch) and bulk-indexes them into Elasticsearch, using the product ID as the document ID so re-indexing never duplicates.
+Then the loader:
+1. **Skips the load** if the same file (by SHA-256), embedded with the same model into the same index, was the last completed load **and** Postgres and Elasticsearch both still hold that many products. A wiped volume, truncated table or deleted index triggers a full reload.
+2. Validates every row with the `Product` model and reports **all** bad rows at once, with line numbers, and rejects duplicate IDs.
+3. Syncs Postgres in **one transaction**: upserts every row and deletes products that are no longer in the file. The file is a full snapshot: either the whole catalog changes or nothing does.
+4. Deletes the cached copies of every loaded or removed product.
+5. Embeds and bulk-indexes products into Elasticsearch in batches of 500, then removes documents for deleted products.
+6. Records the load only after everything succeeded, so a load that fails halfway is retried in full next time.
+
+**Measured on a MacBook (native, not Docker):**
+
+| Step | Time |
+|---|---|
+| Fetch WANDS (~96 MB) | once per machine or Docker volume |
+| Convert + validate 42,994 rows | ~6 s |
+| Full load: Postgres sync + embed + index 42,994 products, model on Apple GPU (`EMBEDDING_DEVICE=mps`) | 222 s |
+| Embedding throughput, CPU vs Apple GPU | 141 vs 448 products/s (so ~5 min on CPU) |
+| Re-run with the same catalog (skipped) | 2 s, mostly hashing the 21 MB file |
+
+Docker runs the model on CPU (containers can't use the Mac GPU), so a first load in Compose takes several minutes. A second `docker compose up` fetched WANDS into its own volume, produced a byte-identical catalog, and skipped the load.
 
 ## Tests
 
@@ -94,9 +114,10 @@ docker compose up -d db redis elasticsearch
 uv run pytest
 ```
 
-74 tests, most against real Postgres 18, Redis 8 and Elasticsearch 9, with the real embedding model:
-- **API:** list, lookup, 404, out-of-stock items, and changes in the database showing up through the API.
-- **Loader:** bad prices, negative stock, empty names, wrong types, unknown columns, duplicate IDs, all errors reported together, loading twice is idempotent, upserts update existing rows.
+90 tests, most against real Postgres 18, Redis 8 and Elasticsearch 9, with the real embedding model, on the 15-product sample catalog. Tests use their own database (`retail_test`), index (`products_test`) and Redis DB (15), so running them never wipes the dev catalog:
+- **API:** pagination (pages, walking the whole catalog via `next_after`, last page, invalid limits), lookup, 404, out-of-stock items, and changes in the database showing up through the API.
+- **Loader:** bad prices, negative stock, empty names, wrong types, unknown columns, duplicate IDs, all errors reported together, loading twice is idempotent, upserts update existing rows, products missing from the file are deleted, an unchanged catalog is skipped only while both stores still hold it.
+- **WANDS:** conversion to the app schema, category fallback, de-duplicated features, deterministic synthetic values, cached files reused, a download with the wrong hash rejected, labels graded, NDCG.
 - **Database:** the `CHECK` constraint rejects a negative price, even when inserted directly.
 - **Caching:** miss then hit, TTL set, a direct database write stays hidden until invalidation, `PATCH` deletes the key, 404s aren't cached, Redis down still serves from Postgres, cache disabled.
 - **Updates:** partial `PATCH`, 404 for unknown IDs, and 422 for empty bodies, invalid values or fields that can't be changed.
@@ -111,16 +132,18 @@ CI type-checks with pyright, runs the tests against Postgres, Redis and Elastics
 
 | Method | Path | Returns |
 |--------|------|---------|
-| GET | `/products` | All products, ordered by ID |
+| GET | `/products?limit=&after=` | One page of products ordered by ID as text, so `W10` comes before `W2` (`limit` 1–200, default 50). `next_after` is the ID to pass as `after` for the next page, `null` on the last |
 | GET | `/products/{id}` | One product, or `404`. Header `X-Cache: HIT`, `MISS` or `BYPASS` |
 | PATCH | `/products/{id}` | Update `price` and/or `stock`. Returns the updated product |
 | GET | `/search?q=` | Products ranked by relevance. Optional `mode` (`keyword` default, `semantic`, `hybrid`), `category`, `in_stock=true`, `size` (1–50, default 10) |
 
 ```bash
-curl -i localhost:8000/products/P001
-curl -X PATCH localhost:8000/products/P001 -H 'Content-Type: application/json' -d '{"price": 99.0}'
-curl 'localhost:8000/search?q=waterproof+boots&in_stock=true'
-curl 'localhost:8000/search?q=earphones&mode=hybrid'
+curl 'localhost:8000/products?limit=3'
+curl 'localhost:8000/products?limit=3&after=W10'
+curl -i localhost:8000/products/W7465
+curl -X PATCH localhost:8000/products/W7465 -H 'Content-Type: application/json' -d '{"price": 99.0}'
+curl 'localhost:8000/search?q=salon+chair&in_stock=true'
+curl 'localhost:8000/search?q=turquoise+pillows&mode=hybrid'
 ```
 
 ## Search
@@ -173,12 +196,39 @@ A local model, [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/a
 
 Runs both searches and merges them with **reciprocal rank fusion**: each product scores `1/(60 + rank)` in each list, summed. RRF uses positions only, so BM25 scores (0 to ~20) and cosine scores (−1 to 1) never have to be put on the same scale. A product near the top of both lists wins. One found by only one method still appears. Implemented in Python, about 15 lines, rather than with Elasticsearch's built-in `rrf` retriever.
 
-### Evaluation
+### Evaluation on real queries (WANDS)
+
+```bash
+uv run python -m scripts.evaluate --dataset wands --k 10
+```
+
+480 real customer queries against the full 42,994-product catalog, scored with WANDS's human labels (Exact = 2, Partial = 1, Irrelevant = 0). NDCG@10 uses all three grades; precision, recall and MRR count only Exact matches.
+
+| Mode | NDCG@10 | Precision@10 | Recall@10 | MRR | p50 latency | p95 latency |
+|---|---|---|---|---|---|---|
+| keyword | 0.698 | 0.345 | 0.212 | 0.532 | 4.0 ms | 8.6 ms |
+| semantic | 0.658 | 0.336 | 0.199 | 0.512 | 11.6 ms | 19.6 ms |
+| hybrid | **0.724** | **0.366** | **0.215** | **0.545** | 16.5 ms | 21.0 ms |
+
+Latency is measured in-process from the eval script (Elasticsearch in Docker, query embedding on CPU), not over HTTP.
+
+**What the numbers say:**
+- **Hybrid wins on every quality metric**, +3.7% NDCG over keyword, for about 4× the latency (16.5 vs 4.0 ms at p50).
+- **On real queries, keyword beats semantic.** That's the reverse of the 15-query hand-written set below, where most queries were synonyms and described needs, which favour vectors. Real shoppers mostly type product words ("salon chair", "turquoise pillows"), which BM25 handles well. This is why evaluating on real queries matters: the toy set overstated semantic search.
+- **Recall@10 looks low (~0.21) because the median query has 10 Exact products and up to hundreds**: 10 results can't cover them. NDCG and MRR are the useful numbers.
+- **101 of the 480 queries have no Exact-labelled product**, so they score 0 on MRR in every mode. Of the 169 keyword "misses", 68 are real misses.
+- **Unjudged products count as irrelevant.** WANDS labels a median of 215 products per query, so a relevant product that nobody labelled lowers the score. This penalises modes that surface different products than the ones that were labelled, which may slightly understate semantic search.
+
+**Next steps this eval makes measurable:** tune field boosts and `SEMANTIC_MIN_SIMILARITY` on WANDS (with a held-out split to avoid overfitting), try a larger embedding model, and add product features (material, dimensions) to the indexed text.
+
+### Evaluation on the sample catalog (15 hand-written queries)
+
 
 [`eval/golden.csv`](eval/golden.csv) has 15 queries, each with hand-labelled relevant products, written before looking at results. They mix exact names, a brand, synonyms, and needs described in plain language.
 
 ```bash
-uv run python -m scripts.evaluate --per-query
+CATALOG_SOURCE=sample uv run python -m app.loader --force
+uv run python -m scripts.evaluate --dataset golden --k 5 --per-query
 ```
 
 | Mode | Precision@5 | Recall@5 | MRR | Queries with no relevant hit |
@@ -273,16 +323,18 @@ app/
   cache.py        # Redis cache-aside helper that falls back when Redis is down
   search.py       # Elasticsearch mappings, indexing, keyword, kNN and hybrid (RRF) search
   embeddings.py   # local embedding model, loaded once per process
-  loader.py       # CSV → validate → upsert into Postgres → invalidate cache
+  loader.py       # CSV → validate → sync Postgres → invalidate cache → index; skips unchanged catalogs
+  wands.py        # fetch WANDS at a pinned commit, verify hashes, convert to the app's schema
 scripts/
   benchmark.py    # latency measurements
-  evaluate.py     # precision@k, recall@k and MRR per search mode
+  evaluate.py     # NDCG@k, precision@k, recall@k, MRR and latency per search mode
 eval/
   golden.csv      # hand-labelled queries and relevant products
 sql/
   schema.sql      # products table with constraints
 data/
-  products.csv    # synthetic catalog (15 products)
+  products.csv    # synthetic sample catalog (15 products), used by tests and CI
+  wands/          # fetched WANDS files + converted catalog (git-ignored)
 tests/
   conftest.py     # fresh database and empty cache per test
   test_api.py
@@ -291,15 +343,29 @@ tests/
   test_semantic.py
   test_config.py
   test_loader.py
+  test_rrf.py
+  test_wands.py
 ```
 
 Routes only call `repository.py`. When storage moved from a JSON file to Postgres, the routes and API responses stayed the same.
 
 ## Decisions & trade-offs
 
+**Real public data (WANDS), with synthetic price and stock.** A 15-product catalog can't show how search behaves at scale, and 15 hand-written queries can't measure it. WANDS gives 43k real products and 480 real queries with human labels, under an MIT license. It has no prices, stock or brands: price and stock are generated from a fixed seed per product, so every run gives the same values, and they are labelled synthetic everywhere. With no brands, the brand field and its search boost do nothing on this catalog.
+
+**Fetched from a pinned commit and checked by SHA-256, not committed to git.** The files are ~96 MB, too big for the repo. Pinning a commit and checking hashes makes every machine load the exact same bytes, and a changed or corrupt download fails instead of silently changing results.
+
+**The loader skips an unchanged catalog.** Embedding 43k products takes minutes, so re-running it on every `docker compose up` would be painful. The loader keys each load on the file's SHA-256 plus the embedding model and index name, and also checks that Postgres and Elasticsearch still hold the expected number of products, so a wiped volume still triggers a reload. `--force` reloads anyway.
+
+**Embed and index in batches of 500, with a long timeout for bulk requests.** Embedding all 43k at once would hold ~400 MB of Python floats. The API keeps its 2-second Elasticsearch timeout, because a slow search should fail fast, but a bulk request with 500 vectors can legitimately take longer, so the loader uses 120 seconds.
+
+**Keyset pagination on `/products`, not offset.** `WHERE id > :after ORDER BY id LIMIT n` uses the primary key index, so page 800 is as fast as page 1. `OFFSET 40000` makes Postgres read and discard 40,000 rows. The cost: no jumping to an arbitrary page number, which a product API rarely needs. One extra row is fetched to know whether there's a next page without a `COUNT(*)`.
+
+**Tests and CI use the 15-product sample, not WANDS.** Tests need known products and exact expected results, and CI shouldn't depend on a 96 MB download. WANDS is used for the local stack and for evaluation.
+
 **Plain SQL with psycopg, not an ORM.** Two queries and one upsert are easy to read as SQL, and the queries the database runs are exactly what's in the code. The cost: no automatic migrations or model-to-table mapping. If the schema grows, SQLAlchemy plus Alembic for migrations would be worth it.
 
-**Upsert on product ID (`INSERT … ON CONFLICT DO UPDATE`).** The loader can be re-run after a crash or after editing the CSV, with no duplicates and no "already exists" errors. The cost: rows removed from the CSV are not deleted from the database. A full sync would need a delete step or soft deletes.
+**The catalog file is a full snapshot: upsert, then delete what's missing.** Rows are upserted on product ID (`INSERT … ON CONFLICT DO UPDATE`), so re-running never duplicates, and products no longer in the file are deleted, all in one transaction. The risk: a valid but truncated file would delete most of the catalog. Row validation catches malformed files, not short ones. A real supplier feed would add a guard, such as refusing to delete more than a few percent of products without a flag, or soft deletes.
 
 **All-or-nothing load in one transaction.** If any row is invalid, nothing changes and the previous catalog keeps serving. That's right for a small catalog we own. For a large supplier feed, one bad row shouldn't block a million good ones: there we'd load the valid rows, quarantine the bad ones, and alert.
 

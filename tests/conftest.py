@@ -1,4 +1,6 @@
+import os
 from collections.abc import Iterator
+from urllib.parse import urlsplit
 
 import psycopg
 import pytest
@@ -7,10 +9,40 @@ from elasticsearch import Elasticsearch
 from redis import Redis
 
 from app import search
-from app.config import Settings, get_settings
+from app.config import Settings, get_settings, load_settings
 from app.embeddings import Embedder, load_embedder
 from app.loader import apply_schema, read_products, upsert_products
 from app.main import app
+
+
+TEST_DATABASE = "retail_test"
+TEST_INDEX = "products_test"
+TEST_REDIS_DB = 15
+
+
+def with_path(url: str, path: str) -> str:
+    return urlsplit(url)._replace(path=path).geturl()
+
+
+def use_test_targets() -> None:
+    """Point tests at their own database, index and Redis DB, so they never wipe the dev catalog."""
+    base = load_settings()
+    try:
+        with psycopg.connect(str(base.database_url), autocommit=True) as conn:
+            exists = conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (TEST_DATABASE,)).fetchone()
+            if not exists:
+                conn.execute(f"CREATE DATABASE {TEST_DATABASE}")
+    except psycopg.OperationalError:
+        pass  # Postgres is down: unit tests still run, database tests fail with a clear connection error.
+    os.environ["DATABASE_URL"] = with_path(str(base.database_url), f"/{TEST_DATABASE}")
+    os.environ["SEARCH_INDEX"] = TEST_INDEX
+    os.environ["CATALOG_SOURCE"] = "sample"
+    if base.redis_url is not None:
+        os.environ["REDIS_URL"] = with_path(str(base.redis_url), f"/{TEST_REDIS_DB}")
+    get_settings.cache_clear()
+
+
+use_test_targets()
 
 
 @pytest.fixture
@@ -23,7 +55,7 @@ def db(settings: Settings) -> Iterator[psycopg.Connection]:
     """Fresh products table loaded from the catalog CSV for each test."""
     with psycopg.connect(str(settings.database_url), autocommit=True) as conn:
         apply_schema(conn)
-        conn.execute("TRUNCATE products")
+        conn.execute("TRUNCATE products, catalog_state")
         upsert_products(conn, read_products(settings.catalog_csv))
         yield conn
 

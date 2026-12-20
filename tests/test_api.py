@@ -1,13 +1,43 @@
 import pytest
 
 
-def test_list_products_returns_full_catalog(client):
-    response = client.get("/products")
+def test_list_products_first_page(client):
+    response = client.get("/products", params={"limit": 10})
 
     assert response.status_code == 200
-    products = response.json()
-    assert len(products) == 15
-    assert [p["id"] for p in products] == sorted(p["id"] for p in products)
+    page = response.json()
+    ids = [p["id"] for p in page["items"]]
+    assert ids == sorted(ids) == [f"P{i:03d}" for i in range(1, 11)]
+    assert page["next_after"] == "P010"
+
+
+def test_following_next_after_walks_whole_catalog_once(client):
+    seen, after = [], None
+    while True:
+        params = {"limit": 4} | ({"after": after} if after else {})
+        page = client.get("/products", params=params).json()
+        seen += [p["id"] for p in page["items"]]
+        after = page["next_after"]
+        if after is None:
+            break
+
+    assert len(seen) == len(set(seen)) == 15
+
+
+def test_last_page_has_no_next(client):
+    page = client.get("/products", params={"after": "P010", "limit": 5}).json()
+
+    assert [p["id"] for p in page["items"]] == ["P011", "P012", "P013", "P014", "P015"]
+    assert page["next_after"] is None
+
+
+def test_page_after_last_id_is_empty(client):
+    assert client.get("/products", params={"after": "P015"}).json() == {"items": [], "next_after": None}
+
+
+@pytest.mark.parametrize("limit", [0, 201, "abc"])
+def test_invalid_limit_is_rejected(client, limit):
+    assert client.get("/products", params={"limit": limit}).status_code == 422
 
 
 def test_get_product_by_id(client):

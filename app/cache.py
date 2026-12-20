@@ -65,7 +65,11 @@ class ProductCache:
         if not keys:
             return
         try:
-            self.client.delete(*keys)
+            # A full catalog load can invalidate 40k+ keys: send DELs of 1,000 keys in one round trip.
+            pipe = self.client.pipeline(transaction=False)
+            for start in range(0, len(keys), 1000):
+                pipe.delete(*keys[start : start + 1000])
+            pipe.execute()
         except RedisError:
             # The entry stays stale until its TTL expires.
             logger.exception("cache invalidation failed for %d keys", len(keys))
