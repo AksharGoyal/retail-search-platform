@@ -18,6 +18,7 @@ from app.main import app
 TEST_DATABASE = "retail_test"
 TEST_INDEX = "products_test"
 TEST_REDIS_DB = 15
+TEST_ADMIN_KEY = "test-admin-key"
 
 
 def with_path(url: str, path: str) -> str:
@@ -37,6 +38,7 @@ def use_test_targets() -> None:
     os.environ["DATABASE_URL"] = with_path(str(base.database_url), f"/{TEST_DATABASE}")
     os.environ["SEARCH_INDEX"] = TEST_INDEX
     os.environ["CATALOG_SOURCE"] = "sample"
+    os.environ["ADMIN_API_KEY"] = TEST_ADMIN_KEY
     if base.redis_url is not None:
         os.environ["REDIS_URL"] = with_path(str(base.redis_url), f"/{TEST_REDIS_DB}")
     get_settings.cache_clear()
@@ -109,6 +111,7 @@ def client(db: psycopg.Connection, settings: Settings) -> Iterator[TestClient]:
         with Redis.from_url(str(settings.redis_url)) as r:
             r.flushdb()
     # Context manager runs the app's lifespan, which opens the pool and cache.
-    with TestClient(app) as c:
+    # Sends the admin key by default; auth tests make their own requests without it.
+    with TestClient(app, headers={"X-API-Key": TEST_ADMIN_KEY}) as c:
         yield c
     app.dependency_overrides.clear()

@@ -8,11 +8,13 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from psycopg_pool import ConnectionPool
 
 from app import repository, search
+from app.auth import require_admin
 from app.cache import ProductCache, create_cache
 from app.config import Settings, get_settings
 from app.db import create_pool
 from app.embeddings import Embedder, load_embedder
 from app.models import Product, ProductPage, ProductUpdate
+from app.ratelimit import RateLimiter, client_key, create_rate_limiter
 
 logger = logging.getLogger(__name__)
 
@@ -24,12 +26,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     pool.open(wait=True, timeout=settings.db_pool_timeout_seconds)
     app.state.pool = pool
     app.state.cache = create_cache(settings)
+    app.state.rate_limiter = create_rate_limiter(settings)
     app.state.search = search.create_client(settings)
     app.state.embedder = start_embedder(settings) if app.state.search is not None else None
     yield
     if app.state.search is not None:
         app.state.search.close()
     app.state.cache.close()
+    app.state.rate_limiter.close()
     pool.close()
 
 
@@ -62,6 +66,10 @@ async def get_search(request: Request) -> Elasticsearch | None:
 
 async def get_embedder(request: Request) -> Embedder | None:
     return request.app.state.embedder
+
+
+async def get_rate_limiter(request: Request) -> RateLimiter:
+    return request.app.state.rate_limiter
 
 
 async def get_app_settings() -> Settings:
@@ -108,7 +116,11 @@ def read_product(product_id: str, pool: Pool, cache: Cache, response: Response) 
     return product
 
 
-@app.patch("/products/{product_id}", responses=NOT_FOUND)
+@app.patch(
+    "/products/{product_id}",
+    responses={**NOT_FOUND, 401: {"description": "Missing or invalid X-API-Key"}},
+    dependencies=[Depends(require_admin)],
+)
 def update_product(
     product_id: str,
     update: ProductUpdate,
@@ -132,10 +144,30 @@ def update_product(
     return product
 
 
-SEARCH_UNAVAILABLE: dict[int | str, dict[str, Any]] = {503: {"description": "Search is not configured or unavailable"}}
+SEARCH_UNAVAILABLE: dict[int | str, dict[str, Any]] = {
+    429: {"description": "Too many searches from this client; retry after Retry-After seconds"},
+    503: {"description": "Search is not configured or unavailable"},
+}
 
 
-@app.get("/search", responses=SEARCH_UNAVAILABLE)
+def limit_search(
+    request: Request, response: Response, limiter: Annotated[RateLimiter, Depends(get_rate_limiter)]
+) -> None:
+    # Search is the expensive endpoint (embedding + kNN), so it's the one worth protecting.
+    if not limiter.enabled:
+        return
+    decision = limiter.hit(client_key(request))
+    headers = {"X-RateLimit-Limit": str(decision.limit), "X-RateLimit-Remaining": str(decision.remaining)}
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit exceeded: {decision.limit} searches per minute",
+            headers={**headers, "Retry-After": str(decision.retry_after)},
+        )
+    response.headers.update(headers)
+
+
+@app.get("/search", responses=SEARCH_UNAVAILABLE, dependencies=[Depends(limit_search)])
 def search_products(
     es: SearchClient,
     embedder: EmbedderDep,

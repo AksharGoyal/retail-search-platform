@@ -6,6 +6,9 @@ x-app-env: &app-env
   ELASTICSEARCH_URL: http://elasticsearch:9200
   # wands: 43k real products, fetched on the first run. sample: the 15-product test catalog.
   CATALOG_SOURCE: ${CATALOG_SOURCE:-wands}
+  # Needed to PATCH products. No default on purpose: unset means every write is refused.
+  ADMIN_API_KEY: ${ADMIN_API_KEY:-}
+  SEARCH_RATE_LIMIT_PER_MINUTE: ${SEARCH_RATE_LIMIT_PER_MINUTE:-60}
 
 services:
   db:
