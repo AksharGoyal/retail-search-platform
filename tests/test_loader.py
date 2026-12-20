@@ -3,7 +3,7 @@ import csv
 import psycopg
 import pytest
 
-from app.loader import read_products, upsert_products
+from app.loader import already_loaded, catalog_key, delete_missing_rows, read_products, record_load, upsert_products
 from app.models import Product
 
 VALID = {
@@ -95,3 +95,33 @@ def test_database_rejects_negative_price(db):
             "INSERT INTO products (id, name, description, category, brand, price, stock)"
             " VALUES ('BAD', 'Bad', '', 'X', 'X', -5, 1)"
         )
+
+
+# --- Catalog sync ---
+
+
+def test_rows_missing_from_snapshot_are_deleted(db):
+    removed = delete_missing_rows(db, ["P001", "P002"])
+
+    assert sorted(removed) == [f"P{i:03d}" for i in range(3, 16)]
+    assert count_rows(db) == 2
+
+
+def test_already_loaded_needs_same_key_and_full_table(db, settings):
+    key = catalog_key(settings.catalog_csv, settings)
+    assert not already_loaded(db, None, key, settings.search_index)
+
+    record_load(db, key, 15)
+    assert already_loaded(db, None, key, settings.search_index)
+    assert not already_loaded(db, None, "other-file", settings.search_index)
+
+    # A truncated or partly deleted table forces a reload even with the same file.
+    db.execute("DELETE FROM products WHERE id = 'P001'")
+    assert not already_loaded(db, None, key, settings.search_index)
+
+
+def test_catalog_key_changes_with_file_contents(tmp_path, settings):
+    first = catalog_key(write_csv(tmp_path, [VALID]), settings)
+    second = catalog_key(write_csv(tmp_path, [{**VALID, "price": "10.99"}]), settings)
+
+    assert first != second

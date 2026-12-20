@@ -8,3 +8,10 @@ CREATE TABLE IF NOT EXISTS products (
     stock       INTEGER NOT NULL CHECK (stock >= 0),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- The last completed load (one row): lets the loader skip work when the same catalog is already loaded.
+CREATE TABLE IF NOT EXISTS catalog_state (
+    source_key  TEXT PRIMARY KEY,
+    products    INTEGER NOT NULL,
+    loaded_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
