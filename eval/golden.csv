@@ -1,0 +1,16 @@
+query,relevant,why
+waterproof boots,P003,exact words in the name
+rain jacket,P004,exact words in the name
+TrailRunner 5,P001,product name with a number
+Northpeak,P001 P003 P004 P013,brand name only
+noise cancelling headphones,P007,exact feature words
+earphones,P007 P008,synonym of earbuds and headphones
+parka,P005,synonym of winter coat
+trainers,P001 P002,British word for sneakers and running shoes
+something to keep me dry in a storm,P004,describes a need without product words
+cold weather clothing,P005,describes a need
+charge my phone on a trip,P009,describes a need
+make coffee at home,P010,describes a need
+camping gear,P013 P011 P012,broad intent across categories
+home workout,P015,describes a need
+bag for my laptop,P014,paraphrase of the name
