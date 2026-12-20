@@ -54,6 +54,7 @@ Environment variables, or a local `.env` file (git-ignored). Validated at startu
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | **required** | Postgres connection string |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
 | `DB_POOL_MIN_SIZE` / `DB_POOL_MAX_SIZE` | `1` / `5` | Connection pool size |
 | `DB_POOL_TIMEOUT_SECONDS` | `10` | Wait for a free connection |
 | `CATALOG_SOURCE` | `sample` (`wands` in Compose) | `wands`: 43k real products. `sample`: 15-product test catalog |
@@ -92,7 +93,7 @@ docker compose up -d db redis elasticsearch
 uv run pytest
 ```
 
-149 tests, mostly against real Postgres, Redis and Elasticsearch with the real embedding model, on the 15-product sample. They use their own database (`retail_test`), index (`products_test`) and Redis DB (15), so they never touch the dev catalog.
+150 tests, mostly against real Postgres, Redis and Elasticsearch with the real embedding model, on the 15-product sample. They use their own database (`retail_test`), index (`products_test`) and Redis DB (15), so they never touch the dev catalog.
 
 | Area | What's covered |
 |---|---|
@@ -111,4 +112,4 @@ uv run pytest
 | Assistant (fake model) | reply parsing, wrong prices and discount claims removed, unknown and out-of-stock products dropped, poor text rebuilt, copied example rejected, off-topic refused without calling the model, live database prices, 503 when the model fails, rate limit, never calls a real model |
 | Configuration | `DATABASE_URL` required, bad URLs and pool sizes rejected |
 
-**CI** (GitHub Actions): pyright type check, the full test suite against service containers, then the whole Compose stack with smoke tests (cache hit, keyword search, semantic search).
+**CI** (GitHub Actions), one workflow with three jobs: `lint` (Ruff lint + format check) and `test` (pyright + the full suite against service containers) run in parallel, then `docker` starts the whole Compose stack and smoke-tests it. Docs-only changes skip CI. **Dependabot** opens weekly PRs for Python packages, GitHub Actions and the Docker base image.
