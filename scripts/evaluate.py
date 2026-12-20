@@ -1,33 +1,36 @@
-"""Score keyword, semantic and hybrid search against hand-labelled golden queries.
+"""Score keyword, semantic and hybrid search against labelled queries.
 
-Usage: uv run python -m scripts.evaluate [--k 5] [--per-query]
-Needs Elasticsearch with the catalog indexed (run the loader first).
+Usage:
+  uv run python -m scripts.evaluate --dataset wands [--k 10]    # 480 real queries, human labels (WANDS)
+  uv run python -m scripts.evaluate --dataset golden [--per-query]  # 15 hand-labelled queries, sample catalog
+Needs Elasticsearch with the matching catalog indexed (run the loader first).
 """
 
 import argparse
 import csv
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+import math
+import time
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from statistics import mean
+from statistics import mean, quantiles
 
-from app import search
+from app import search, wands
 from app.config import ROOT, get_settings
 from app.embeddings import load_embedder
+from app.wands import JudgedQuery
 
 GOLDEN_PATH = ROOT / "eval" / "golden.csv"
 MODES: tuple[search.SearchMode, ...] = ("keyword", "semantic", "hybrid")
 
 
-@dataclass(frozen=True)
-class GoldenQuery:
-    query: str
-    relevant: frozenset[str]
-
-
-def read_golden(path: Path) -> list[GoldenQuery]:
+def read_golden(path: Path) -> list[JudgedQuery]:
+    """Golden CSV: a query and the space-separated IDs of its relevant products (grade 1)."""
     with path.open(newline="", encoding="utf-8") as f:
-        return [GoldenQuery(row["query"], frozenset(row["relevant"].split())) for row in csv.DictReader(f)]
+        return [JudgedQuery(row["query"], dict.fromkeys(row["relevant"].split(), 1)) for row in csv.DictReader(f)]
+
+
+def relevant_set(grades: Mapping[str, int], min_grade: int) -> frozenset[str]:
+    return frozenset(doc for doc, grade in grades.items() if grade >= min_grade)
 
 
 def precision_at_k(ranked: Sequence[str], relevant: frozenset[str], k: int) -> float:
@@ -37,6 +40,8 @@ def precision_at_k(ranked: Sequence[str], relevant: frozenset[str], k: int) -> f
 
 def recall_at_k(ranked: Sequence[str], relevant: frozenset[str], k: int) -> float:
     """Share of the relevant products found in the top k."""
+    if not relevant:
+        return 0.0
     return sum(doc in relevant for doc in ranked[:k]) / len(relevant)
 
 
@@ -48,10 +53,25 @@ def reciprocal_rank(ranked: Sequence[str], relevant: frozenset[str]) -> float:
     return 0.0
 
 
+def ndcg_at_k(ranked: Sequence[str], grades: Mapping[str, int], k: int) -> float:
+    """Graded ranking quality, 0 to 1: higher grades near the top score more; 1 is the best possible order.
+
+    Each result adds (2^grade - 1) / log2(position + 1). Divided by the same sum for the ideal order.
+    """
+
+    def dcg(gains: Sequence[int]) -> float:
+        return sum((2**g - 1) / math.log2(i + 2) for i, g in enumerate(gains))
+
+    ideal = dcg(sorted(grades.values(), reverse=True)[:k])
+    if ideal == 0:
+        return 0.0
+    return dcg([grades.get(doc, 0) for doc in ranked[:k]]) / ideal
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Score search modes against golden queries.")
-    parser.add_argument("--golden", type=Path, default=GOLDEN_PATH)
-    parser.add_argument("--k", type=int, default=5)
+    parser = argparse.ArgumentParser(description="Score search modes against labelled queries.")
+    parser.add_argument("--dataset", choices=["wands", "golden"], default="wands")
+    parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--per-query", action="store_true", help="also show the top k IDs for every query")
     args = parser.parse_args()
 
@@ -61,6 +81,12 @@ def main() -> None:
         parser.error("ELASTICSEARCH_URL is not set")
     embedder = load_embedder(settings.embedding_model, settings.embedding_device)
     index, k = settings.search_index, args.k
+
+    if args.dataset == "wands":
+        # WANDS grades: 2 Exact, 1 Partial, 0 Irrelevant. Recall, precision and MRR count Exact only.
+        queries, min_grade = wands.read_judgments(settings.wands_dir), 2
+    else:
+        queries, min_grade = read_golden(GOLDEN_PATH), 1
 
     runners: dict[search.SearchMode, Callable[[str], search.SearchResults]] = {
         "keyword": lambda q: search.search_products(es, index, q, size=k),
@@ -79,32 +105,42 @@ def main() -> None:
         ),
     }
 
-    golden = read_golden(args.golden)
-    ranked = {
-        mode: [[hit.product.id for hit in run(g.query).results] for g in golden] for mode, run in runners.items()
-    }
+    ranked: dict[search.SearchMode, list[list[str]]] = {}
+    latency_ms: dict[search.SearchMode, list[float]] = {}
+    for mode, run in runners.items():
+        run(queries[0].query)  # warm-up: first calls pay connection and model start-up costs
+        ranked[mode], latency_ms[mode] = [], []
+        for q in queries:
+            started = time.perf_counter()
+            results = run(q.query)
+            latency_ms[mode].append((time.perf_counter() - started) * 1000)
+            ranked[mode].append([hit.product.id for hit in results.results])
     es.close()
 
-    print(f"{len(golden)} golden queries, k={k}, model={settings.embedding_model}\n")
-    print(f"| Mode | Precision@{k} | Recall@{k} | MRR | Queries with no relevant hit |")
-    print("|---|---|---|---|---|")
+    print(f"{len(queries)} {args.dataset} queries, k={k}, model={settings.embedding_model}\n")
+    print(f"| Mode | NDCG@{k} | Precision@{k} | Recall@{k} | MRR | No relevant hit | p50 ms | p95 ms |")
+    print("|---|---|---|---|---|---|---|---|")
     for mode in MODES:
-        rows = list(zip(ranked[mode], golden, strict=True))
-        p = mean(precision_at_k(r, g.relevant, k) for r, g in rows)
-        rec = mean(recall_at_k(r, g.relevant, k) for r, g in rows)
-        mrr = mean(reciprocal_rank(r, g.relevant) for r, g in rows)
-        misses = sum(reciprocal_rank(r, g.relevant) == 0 for r, g in rows)
-        print(f"| {mode} | {p:.2f} | {rec:.2f} | {mrr:.2f} | {misses} |")
+        rows = [(r, q.grades, relevant_set(q.grades, min_grade)) for r, q in zip(ranked[mode], queries, strict=True)]
+        ndcg = mean(ndcg_at_k(r, g, k) for r, g, _ in rows)
+        p = mean(precision_at_k(r, rel, k) for r, _, rel in rows)
+        rec = mean(recall_at_k(r, rel, k) for r, _, rel in rows)
+        mrr = mean(reciprocal_rank(r, rel) for r, _, rel in rows)
+        misses = sum(reciprocal_rank(r, rel) == 0 for r, _, rel in rows)
+        cuts = quantiles(latency_ms[mode], n=100)
+        print(
+            f"| {mode} | {ndcg:.3f} | {p:.3f} | {rec:.3f} | {mrr:.3f} | {misses} of {len(rows)} "
+            f"| {cuts[49]:.1f} | {cuts[94]:.1f} |"
+        )
 
     if args.per_query:
-        print("\n| Query | Relevant | " + " | ".join(MODES) + " |")
-        print("|---|---|" + "---|" * len(MODES))
-        for i, g in enumerate(golden):
+        print("\n| Query | " + " | ".join(MODES) + " |")
+        print("|---|" + "---|" * len(MODES))
+        for i, q in enumerate(queries):
+            relevant = relevant_set(q.grades, min_grade)
             # Bold marks a relevant hit.
-            cells = [
-                " ".join(f"**{d}**" if d in g.relevant else d for d in ranked[mode][i]) or "—" for mode in MODES
-            ]
-            print(f"| {g.query} | {' '.join(sorted(g.relevant))} | " + " | ".join(cells) + " |")
+            cells = [" ".join(f"**{d}**" if d in relevant else d for d in ranked[mode][i]) or "—" for mode in MODES]
+            print(f"| {q.query} | " + " | ".join(cells) + " |")
 
 
 if __name__ == "__main__":
