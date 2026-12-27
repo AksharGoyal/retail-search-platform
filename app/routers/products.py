@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from app import repository, search
 from app.auth import require_admin
 from app.dependencies import AppSettings, Cache, EmbedderDep, Pool, SearchClient
-from app.models import Product, ProductPage, ProductUpdate
+from app.models import Product, ProductId, ProductPage, ProductUpdate
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +22,7 @@ def not_found(product_id: str) -> HTTPException:
 @router.get("")
 def list_products(
     pool: Pool,
-    after: Annotated[str | None, Query(description="Return products with an ID after this one")] = None,
+    after: Annotated[ProductId | None, Query(description="Return products with an ID after this one")] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> ProductPage:
     # Fetch one extra row to know whether another page exists, without a separate COUNT.
@@ -32,7 +32,7 @@ def list_products(
 
 
 @router.get("/{product_id}", response_model=Product, responses=NOT_FOUND)
-def read_product(product_id: str, pool: Pool, cache: Cache, response: Response) -> Product | Response:
+def read_product(product_id: ProductId, pool: Pool, cache: Cache, response: Response) -> Product | Response:
     if (cached := cache.get_json(product_id)) is not None:
         # Already valid JSON written by cache.set: skip parsing, validating and re-serializing.
         return Response(content=cached, media_type="application/json", headers={"X-Cache": "HIT"})
@@ -50,7 +50,7 @@ def read_product(product_id: str, pool: Pool, cache: Cache, response: Response) 
     dependencies=[Depends(require_admin)],
 )
 def update_product(
-    product_id: str,
+    product_id: ProductId,
     update: ProductUpdate,
     pool: Pool,
     cache: Cache,
@@ -67,6 +67,7 @@ def update_product(
         try:
             search.index_product(es, settings.search_index, product, embedder)
         except search.SearchError:
-            # Postgres already has the change; search shows the old values until the next full re-index.
+            # Postgres already has the change; search shows the old values until the next loader run.
             logger.exception("search index update failed for %s", product_id)
+            repository.mark_search_pending(pool, product_id)
     return product

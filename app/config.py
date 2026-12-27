@@ -58,6 +58,9 @@ class Settings(BaseSettings):
     llm_local_model: str = Field(default="Qwen/Qwen2.5-0.5B-Instruct", min_length=1)
     llm_device: str = "cpu"
     llm_max_new_tokens: int = Field(default=160, ge=16, le=2048)
+    # Questions running or waiting for the model at once; more get a 503. The local model answers one at a time,
+    # so 2 means at most one waits. Raise it for a hosted API that answers in parallel.
+    llm_max_pending: int = Field(default=2, ge=1, le=20)
     llm_base_url: HttpUrl | None = HttpUrl("https://router.huggingface.co/v1")
     llm_model: str = Field(default="google/gemma-3-12b-it", min_length=1)
     llm_api_key: SecretStr | None = None

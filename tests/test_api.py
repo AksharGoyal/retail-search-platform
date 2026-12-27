@@ -95,10 +95,25 @@ def test_patch_missing_product_returns_404(client):
 
 @pytest.mark.parametrize(
     "body",
-    [{}, {"price": -1}, {"price": 0}, {"stock": -1}, {"name": "Renamed"}],
+    [
+        {},
+        {"price": -1},
+        {"price": 0},
+        {"price": 0.001},  # NUMERIC(10, 2) would round it to 0.00
+        {"price": 1e12},
+        {"stock": -1},
+        {"stock": 3_000_000_000},  # larger than a Postgres INTEGER
+        {"name": "Renamed"},
+    ],
 )
 def test_patch_rejects_invalid_body(client, body):
     response = client.patch("/products/P001", json=body)
 
     assert response.status_code == 422
     assert client.get("/products/P001").json()["price"] == 119.99
+
+
+@pytest.mark.parametrize("path", ["/products/%00", "/products?after=%00"])
+def test_null_byte_in_id_is_rejected(client, path):
+    # Postgres text can't hold a null byte, so it must never reach a query.
+    assert client.get(path).status_code == 422

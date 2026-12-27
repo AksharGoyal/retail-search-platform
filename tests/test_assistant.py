@@ -1,4 +1,6 @@
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -6,7 +8,7 @@ from app import assistant
 from app.assistant import check_answer, parse_reply, recommend
 from app.config import Settings
 from app.dependencies import get_assistant_limiter, get_llm
-from app.llm import LLMError, LocalLLM, OpenAICompatibleLLM, create_llm
+from app.llm import BoundedLLM, LLMBusyError, LLMError, LocalLLM, OpenAICompatibleLLM, create_llm
 from app.main import app
 from app.models import Product
 from app.ratelimit import RateLimiter
@@ -62,25 +64,39 @@ def test_unusable_reply_raises(reply):
 # --- Answer checks ---
 
 
-def test_correct_price_is_kept():
-    answer, triggered = check_answer("The Mug costs $12.50. The Lamp is $1,299.00.", [MUG, LAMP])
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "It costs only $9.99!",
+        "The Lamp costs $12.50.",  # a real price, but the Mug's
+        "It costs €20.",
+        "Yours for 20 dollars.",
+        "It is priced at 20.",
+    ],
+)
+def test_any_price_from_the_model_is_removed(claim):
+    assert check_answer(f"The Mug is great. {claim}") == ("The Mug is great.", ["price_claim"])
 
-    assert answer == "The Mug costs $12.50. The Lamp is $1,299.00."
-    assert triggered == []
 
-
-def test_wrong_price_sentence_is_removed():
-    answer, triggered = check_answer("The Mug is great. It costs only $9.99!", [MUG])
-
-    assert answer == "The Mug is great."
-    assert triggered == ["price_mismatch"]
+@pytest.mark.parametrize("text", ["It holds 300 pounds.", "The slim shape saves space in 2 rooms."])
+def test_numbers_that_are_not_prices_are_kept(text):
+    assert check_answer(text) == (text, [])
 
 
 @pytest.mark.parametrize(
-    "claim", ["Get 20% off today.", "It's on sale this week.", "Use coupon code SAVE10.", "Now 15 percent cheaper."]
+    "claim",
+    [
+        "Get 20% off today.",
+        "It's on sale this week.",
+        "Use coupon code SAVE10.",
+        "Now 15 percent cheaper.",
+        "Everything is half price.",
+        "It is half off right now.",
+        "It comes with free delivery.",
+    ],
 )
 def test_discount_claims_are_removed(claim):
-    answer, triggered = check_answer(f"The Mug fits. {claim}", [MUG])
+    answer, triggered = check_answer(f"The Mug fits. {claim}")
 
     assert answer == "The Mug fits."
     assert triggered == ["discount_claim"]
@@ -89,7 +105,7 @@ def test_discount_claims_are_removed(claim):
 def test_saying_there_is_no_discount_is_allowed():
     text = "I don't have discount information for these products."
 
-    assert check_answer(text, [MUG]) == (text, [])
+    assert check_answer(text) == (text, [])
 
 
 # --- Recommend ---
@@ -176,9 +192,10 @@ def test_local_model_is_loaded_only_when_first_used(settings):
 
     llm = create_llm(custom)
 
-    assert isinstance(llm, LocalLLM)
-    assert llm.model_name == "Qwen/Qwen2.5-0.5B-Instruct"
-    assert llm._model is None  # nothing downloaded or loaded at startup
+    assert isinstance(llm, BoundedLLM)
+    assert isinstance(llm.inner, LocalLLM)
+    assert llm.inner.model_name == "Qwen/Qwen2.5-0.5B-Instruct"
+    assert llm.inner._model is None  # nothing downloaded or loaded at startup
 
 
 def test_unusable_reply_falls_back_to_top_results():
@@ -216,9 +233,9 @@ def test_recommends_products_with_live_prices(ask, db):
     assert body["refused"] is False
     assert [p["id"] for p in body["products"]] == ["P007"]
     assert body["products"][0]["price"] == 42.0
-    # The stale price in the model's text was removed.
+    # Prices in the model's text are always removed.
     assert body["answer"] == "The QuietWave Headphones cancel noise well."
-    assert body["guardrails"] == ["price_mismatch"]
+    assert body["guardrails"] == ["price_claim"]
 
 
 def test_model_only_sees_retrieved_products(ask):
@@ -247,6 +264,42 @@ def test_model_failure_returns_503(ask):
 
     assert response.status_code == 503
     assert response.json() == {"detail": "Assistant is temporarily unavailable"}
+
+
+def test_full_model_queue_is_refused_at_once_and_frees_up():
+    started, release = threading.Event(), threading.Event()
+
+    class SlowLLM:
+        def complete(self, messages: list[dict[str, str]]) -> str:
+            started.set()
+            assert release.wait(timeout=5)
+            return "done"
+
+    llm = BoundedLLM(SlowLLM(), max_pending=1)
+    with ThreadPoolExecutor(1) as executor:
+        first = executor.submit(llm.complete, [])
+        assert started.wait(timeout=5)
+        with pytest.raises(LLMBusyError):
+            llm.complete([])
+        release.set()
+        assert first.result(timeout=5) == "done"
+    assert llm.complete([]) == "done"
+
+
+def test_failed_model_call_frees_its_place():
+    llm = BoundedLLM(FakeLLM(error=LLMError("timeout")), max_pending=1)
+
+    for _ in range(2):
+        with pytest.raises(LLMError, match="timeout"):
+            llm.complete([])
+
+
+def test_busy_model_returns_503_with_retry_after(ask):
+    response, _ = ask("waterproof boots", FakeLLM(error=LLMBusyError("busy")))
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Assistant is busy, try again shortly"}
+    assert int(response.headers["Retry-After"]) > 0
 
 
 def test_no_model_configured_returns_503(ask):

@@ -59,7 +59,7 @@ def db(settings: Settings) -> Iterator[psycopg.Connection]:
     """Fresh products table loaded from the catalog CSV for each test."""
     with psycopg.connect(str(settings.database_url), autocommit=True) as conn:
         apply_schema(conn)
-        conn.execute("TRUNCATE products, catalog_state")
+        conn.execute("TRUNCATE products, catalog_state, search_pending")
         upsert_products(conn, read_products(settings.catalog_csv))
         yield conn
 

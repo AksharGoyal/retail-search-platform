@@ -52,3 +52,13 @@ def update_product(pool: ConnectionPool, product_id: str, update: ProductUpdate)
             {"id": product_id, "price": update.price, "stock": update.stock},
         )
         return cur.fetchone()
+
+
+def mark_search_pending(pool: ConnectionPool, product_id: str) -> None:
+    """Remember that search holds old values for this product, so the loader can re-index it."""
+    with pool.connection() as conn:
+        conn.execute(
+            "INSERT INTO search_pending (product_id) VALUES (%s)"
+            " ON CONFLICT (product_id) DO UPDATE SET marked_at = now()",
+            (product_id,),
+        )

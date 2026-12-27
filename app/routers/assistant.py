@@ -6,15 +6,18 @@ from fastapi import APIRouter, Depends, HTTPException
 from app import assistant, repository, search
 from app.assistant import AssistantAnswer, AssistantQuestion
 from app.dependencies import AppSettings, EmbedderDep, LLMDep, Pool, SearchClient, limit_assistant
-from app.llm import LLMError
+from app.llm import LLMBusyError, LLMError
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["assistant"])
 
+# Roughly one answer from the local model on CPU.
+BUSY_RETRY_SECONDS = 45
+
 ASSISTANT_ERRORS: dict[int | str, dict[str, Any]] = {
     429: {"description": "Too many questions from this client; retry after Retry-After seconds"},
-    503: {"description": "Search or the language model is not configured or unavailable"},
+    503: {"description": "Search or the language model is not configured, unavailable or busy"},
 }
 
 
@@ -59,6 +62,12 @@ def ask_assistant(
     products = repository.get_products_by_ids(pool, [hit.product.id for hit in hits.results])
     try:
         return assistant.recommend(llm, question, products)
+    except LLMBusyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Assistant is busy, try again shortly",
+            headers={"Retry-After": str(BUSY_RETRY_SECONDS)},
+        ) from None
     except LLMError:
         logger.exception("assistant model call failed for %r", question)
         raise HTTPException(status_code=503, detail="Assistant is temporarily unavailable") from None

@@ -3,8 +3,8 @@
 Guardrails, all enforced in code rather than trusted to the prompt:
 1. Off-topic questions are refused before the model is called (no product is similar enough).
 2. The model may only recommend products it was shown; any other ID is dropped.
-3. Prices and stock in the response come from Postgres. A sentence stating a price that doesn't match
-   the database, or any percentage or sale claim (the catalog has no discounts), is removed.
+3. Prices and stock come only from Postgres. Any sentence of the model's that mentions money, a
+   percentage, a sale or free delivery is removed, even if the price is real: it may be another product's.
 4. Small models pick products well but often write poor text ("W123 - desk"). If the answer isn't a real
    sentence, it is rewritten from database fields. Questions about discounts get a fixed, true reply.
 """
@@ -93,27 +93,24 @@ def parse_reply(text: str) -> tuple[str, list[str]]:
     return answer.strip(), [str(i) for i in ids]
 
 
-MONEY = re.compile(r"(?:\$|USD\s?)(\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)\s?(?:dollars?|USD)\b", re.IGNORECASE)
+# "pounds" is left out on purpose: in this catalog it's a weight.
+MONEY = re.compile(r"[$€£¥]|\b(?:usd|eur|gbp|dollars?|euros?|bucks)\b|\b(?:costs?|priced?)\b.*\d", re.IGNORECASE)
 PERCENT = re.compile(r"\d+(?:\.\d+)?\s?(?:%|percent)", re.IGNORECASE)
 SALE_CLAIM = re.compile(
-    r"\b(?:on sale|discounted|coupon code|promo code|clearance|limited[- ]time offer|special offer)\b", re.IGNORECASE
+    r"\b(?:on sale|discounted|coupon code|promo code|clearance|limited[- ]time offer|special offer"
+    r"|half[- ](?:price|off)|free (?:delivery|shipping))\b",
+    re.IGNORECASE,
 )
 SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 
 
-def mentioned_prices(sentence: str) -> list[float]:
-    return [float((a or b).replace(",", "")) for a, b in MONEY.findall(sentence)]
-
-
-def check_answer(answer: str, products: Sequence[Product]) -> tuple[str, list[str]]:
-    """Remove sentences with a wrong price or a discount claim; return the cleaned answer and what was triggered."""
-    real_prices = [p.price for p in products]
+def check_answer(answer: str) -> tuple[str, list[str]]:
+    """Remove sentences with a price or a discount claim; return the cleaned answer and what was triggered."""
     kept: list[str] = []
     triggered: list[str] = []
     for sentence in SENTENCE_END.split(answer.strip()):
-        prices = mentioned_prices(sentence)
-        if any(all(abs(price - real) > 0.005 for real in real_prices) for price in prices):
-            triggered.append("price_mismatch")
+        if MONEY.search(sentence):
+            triggered.append("price_claim")
             continue
         if PERCENT.search(sentence) or SALE_CLAIM.search(sentence):
             triggered.append("discount_claim")
@@ -139,7 +136,7 @@ def recommend(llm: LLM, question: str, products: Sequence[Product]) -> Assistant
     known = [i for i in dict.fromkeys(cited) if i in by_id]
     if len(known) < len(set(cited)):
         guardrails.append("unknown_product")
-    answer, triggered = check_answer(answer, products)
+    answer, triggered = check_answer(answer)
     guardrails += triggered
     chosen = [by_id[i] for i in known]
     if not is_usable(answer, products):

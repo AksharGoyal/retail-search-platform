@@ -10,6 +10,7 @@ x-app-env: &app-env
   ADMIN_API_KEY: ${ADMIN_API_KEY:-}
   SEARCH_RATE_LIMIT_PER_MINUTE: ${SEARCH_RATE_LIMIT_PER_MINUTE:-60}
 
+# Data stores publish on 127.0.0.1 only: they have weak or no passwords, so the network must not reach them.
 services:
   db:
     image: postgres:18
@@ -18,7 +19,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-retail}
       POSTGRES_DB: ${POSTGRES_DB:-retail}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       # Postgres 18 images keep data under /var/lib/postgresql/<version>/
       - postgres-data:/var/lib/postgresql
@@ -31,7 +32,7 @@ services:
   redis:
     image: redis:8-alpine
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -46,7 +47,7 @@ services:
       xpack.security.enabled: "false"
       ES_JAVA_OPTS: -Xms512m -Xmx512m
     ports:
-      - "${ELASTICSEARCH_PORT:-9200}:9200"
+      - "127.0.0.1:${ELASTICSEARCH_PORT:-9200}:9200"
     volumes:
       - es-data:/usr/share/elasticsearch/data
     healthcheck:
@@ -88,6 +89,7 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:-https://router.huggingface.co/v1}
       LLM_MODEL: ${LLM_MODEL:-google/gemma-3-12b-it}
       LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MAX_PENDING: ${LLM_MAX_PENDING:-2}
     ports:
       - "${API_PORT:-8000}:8000"
     depends_on:
