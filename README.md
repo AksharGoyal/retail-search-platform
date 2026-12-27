@@ -12,7 +12,7 @@ A product search backend for an online store: a REST API over **43,000 real prod
 |---|---|
 | Search quality, 480 real queries | **Hybrid NDCG@10 0.724** vs keyword 0.698 vs semantic 0.658 |
 | Search latency (p50) | keyword 4 ms · hybrid 17 ms |
-| Shopping assistant, 24 test questions | **24 of 24**: in-stock picks, no invented discounts, off-topic refused · 0.8 s p50 on a Mac GPU |
+| Shopping assistant, 24 test questions | **24 of 24**: in-stock picks, no invented discounts, off-topic refused · 1.0 s p50 on a Mac GPU |
 | Product lookup latency (p50) | **0.70 ms**, down from 1.42 ms after profiling |
 | Tests | 169, against real Postgres, Redis and Elasticsearch, run in CI |
 

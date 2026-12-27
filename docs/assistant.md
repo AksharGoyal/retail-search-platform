@@ -46,12 +46,10 @@ question ─► off-topic check ─► hybrid search (in stock only, top 5) ─�
 
 | Where the model runs | p50 | p95 |
 |---|---|---|
-| Mac GPU (`LLM_DEVICE=mps`, API run natively) | 0.8 s | 1.6 s |
+| Mac GPU (`LLM_DEVICE=mps`, API run natively) | 1.0 s | 1.8 s |
 | CPU inside Docker (the Compose default) | ~48 s | not measured |
 
-These results were measured before the price rule became stricter (it now removes every price the model writes, not only wrong ones) and have not been re-measured.
-
-**Guardrails fired:** answer rebuilt from the database 16 times, discount line added 4 times, a discount claim removed once.
+**Guardrails fired:** answer rebuilt from the database 16 times, discount line added 4 times, a price removed twice, a discount claim removed once. Latency is from a second run, with the model already loaded.
 
 **What it means:**
 - **The 0.5B model is good at choosing, bad at writing.** Its product picks were sensible (a bedside lamp, a hallway shoe bench, a gaming chair), but 16 of 18 answers had to be rebuilt from the database. In effect it works as a smart re-ranker, and the code writes the text. That's why the checks are in code, not in the prompt.
