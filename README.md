@@ -125,17 +125,45 @@ curl -X PATCH localhost:8000/products/W7465 \
 
 ## How it works
 
-```
-                      loader: validate → sync → embed → index
-WANDS dataset ──────► Postgres (source of truth) ──► Elasticsearch (text + vectors)
+```mermaid
+flowchart LR
+  subgraph writers [Writes]
+    loader[Loader<br/>whole catalog]
+    patch[PATCH /products/id<br/>one product]
+  end
+  subgraph stores [Data]
+    pg[(Postgres<br/>source of truth)]
+    redis[(Redis<br/>cache, rebuildable)]
+    es[(Elasticsearch<br/>text + vectors, rebuildable)]
+  end
+  subgraph reads [FastAPI reads]
+    products[GET /products]
+    assistant[POST /assistant]
+    search[GET /search]
+  end
+  llm[Small local LLM]
 
-client ──► FastAPI
-             ├─ GET   /products/{id}  → Redis cache, else Postgres
-             ├─ GET   /products       → Postgres, paginated
-             ├─ PATCH /products/{id}  → API key → Postgres → clear cache → re-index
-             ├─ GET   /search         → rate limit → Elasticsearch: keyword, semantic or hybrid
-             └─ POST  /assistant      → off-topic check → hybrid search → Postgres → small LLM → checks
+  loader & patch ==>|1. commit| pg
+  loader & patch ==>|2. clear| redis
+  loader & patch ==>|3. embed + index| es
+
+  redis -->|cache hit| products
+  pg -->|cache miss, lists| products
+  pg -->|live price + stock| assistant
+  es -->|candidates| assistant
+  es -->|ranked results| search
+  assistant <-->|picks 1–3| llm
 ```
+
+Arrows follow the data: thick arrows are writes, numbered in order; thin arrows are reads.
+
+| Request | Path |
+|---|---|
+| `GET /products/{id}` | Redis cache, else Postgres |
+| `GET /products` | Postgres, paginated |
+| `PATCH /products/{id}` | API key → Postgres → clear cache → re-index |
+| `GET /search` | rate limit → Elasticsearch: keyword, semantic or hybrid |
+| `POST /assistant` | rate limit → off-topic check → hybrid search → Postgres → small LLM → checks |
 
 - **Postgres** holds the truth. **Elasticsearch** is a copy for search that can always be rebuilt.
 - **The loader** checks every row, then updates Postgres in a single transaction. It skips the whole load if the catalog hasn't changed (2 s instead of minutes).
