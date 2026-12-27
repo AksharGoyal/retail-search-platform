@@ -164,6 +164,8 @@ Each entry: what was chosen, why, and what it costs. Grouped by area.
 
 **Embedding model baked into the image.** No download at container start, no dependency on Hugging Face being reachable, no silent version change (`HF_HUB_OFFLINE=1`).
 
+**Architecture diagram in Mermaid, not an image.** It is text in the README, so diagram changes show up in PR diffs next to the code they describe, and GitHub renders it. Cost: little control over layout, and viewers without Mermaid support show the source.
+
 ## Hosting
 
 **Runs locally with one command, not hosted.**
