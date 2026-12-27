@@ -110,7 +110,8 @@ Each entry: what was chosen, why, and what it costs. Grouped by area.
 
 **Index kept in sync by a dual write, not a change stream.**
 - Why: `PATCH` updates Postgres, then re-indexes that one document. Simple, fine at this scale.
-- Cost: if indexing fails, search shows old values until the next load. Robust alternatives: an outbox table or change data capture (Debezium), at the cost of more infrastructure.
+- If indexing fails, the product is noted in `search_pending`, and the next loader run re-indexes it from Postgres.
+- Cost: search shows old values until then, and a crash between the two writes leaves no note. Robust alternatives: an outbox table or change data capture (Debezium), at the cost of more infrastructure.
 
 **`PATCH` re-embeds the product.** A few ms per update; skipping it would leave a stale vector if names ever become editable.
 
@@ -121,12 +122,16 @@ Each entry: what was chosen, why, and what it costs. Grouped by area.
 ## Shopping assistant
 
 **Facts are enforced in code, not trusted to the prompt.**
-- Why: a model can ignore instructions. Prices and stock in the response come from Postgres; sentences with a wrong price or a discount claim are removed; IDs the model wasn't shown are dropped.
+- Why: a model can ignore instructions. Prices and stock in the response come from Postgres; any sentence of the model's with a price or a discount claim is removed; IDs the model wasn't shown are dropped.
 - Cost: regexes catch the common patterns ("$9.99", "20% off", "on sale"), not every possible wording.
 
 **Off-topic questions are refused before calling the model.**
 - Why: cheaper and more reliable than asking the model to refuse. Calibrated on the 43k catalog: cosine 0.45, or every word in a product name (for brand names the model doesn't understand).
 - Cost: 7 of 480 real queries are refused, mostly brand names not present in any product name.
+
+**At most two questions running or waiting for the model; more get `503` at once.**
+- Why: every waiting question holds a worker thread. In a test with 50 questions at 0.25 s each, a product read went from 3 ms to 1.8 s; with the limit it took 9 ms. A quick "try again" also beats waiting minutes for an answer.
+- Cost: a burst of questions sees errors. A hosted API that answers in parallel should raise `LLM_MAX_PENDING`.
 
 **Retrieve in-stock products only.** The assistant shouldn't recommend something the shopper can't buy. Asking about out-of-stock items isn't supported.
 

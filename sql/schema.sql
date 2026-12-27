@@ -15,3 +15,9 @@ CREATE TABLE IF NOT EXISTS catalog_state (
     products    INTEGER NOT NULL,
     loaded_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Products whose search update failed: the next loader run re-indexes them from the products table.
+CREATE TABLE IF NOT EXISTS search_pending (
+    product_id  TEXT PRIMARY KEY REFERENCES products (id) ON DELETE CASCADE,
+    marked_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);

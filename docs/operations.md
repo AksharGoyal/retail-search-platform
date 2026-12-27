@@ -28,12 +28,12 @@ Locally: `uv run python -m app.loader [--csv path/to/file.csv] [--force]`.
 2. Converts products to this app's schema: ID `W<product_id>`, first product class as category (else the last level of the category path), description plus color and style, generated price (median ~$150) and stock (~10% out of stock), empty brand.
 
 **Then the loader:**
-1. **Skips** if this exact file, model and index were the last completed load and both Postgres and Elasticsearch still hold that many products.
+1. **Skips** if this exact file, model and index were the last completed load and both Postgres and Elasticsearch still hold that many products. Before skipping, it re-indexes any product whose search update failed after a `PATCH`, from its current row in Postgres.
 2. **Validates** every row and reports all bad rows at once, with line numbers. Rejects duplicate IDs.
 3. **Syncs Postgres in one transaction:** upserts every row, deletes products no longer in the file.
 4. **Invalidates** the cache for every loaded or removed product.
 5. **Embeds and indexes** into Elasticsearch in batches of 500, then removes deleted products from the index.
-6. **Records the load** only after everything succeeded, so a failed load is retried in full next time.
+6. **Records the load** only after everything succeeded. The previous record is cleared in the same transaction as step 3, so after a failed load no catalog counts as loaded and the next run does a full load.
 
 **Timings (MacBook):**
 
@@ -80,11 +80,12 @@ Environment variables, or a local `.env` file (git-ignored). Validated at startu
 | `LLM_MAX_NEW_TOKENS` | `160` | Longest answer the model may write |
 | `LLM_BASE_URL` / `LLM_MODEL` / `LLM_API_KEY` | Hugging Face router / `google/gemma-3-12b-it` / unset | For `api`. Without a key, a remote API counts as not configured |
 | `LLM_TIMEOUT_SECONDS` | `60` | Give up on the API after this |
+| `LLM_MAX_PENDING` | `2` | Questions running or waiting for the model at once. More get `503` with `Retry-After` |
 | `ASSISTANT_MIN_SIMILARITY` | `0.45` | Off-topic cut-off (calibrated on WANDS) |
 | `ASSISTANT_CONTEXT_SIZE` | `5` | Products shown to the model |
 | `ASSISTANT_RATE_LIMIT_PER_MINUTE` | `10` | Questions per client IP per minute. `0` disables |
 
-Compose builds `DATABASE_URL` from `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` (default `retail`). `POSTGRES_PORT`, `REDIS_PORT`, `ELASTICSEARCH_PORT` and `API_PORT` change host ports.
+Compose builds `DATABASE_URL` from `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` (default `retail`). `POSTGRES_PORT`, `REDIS_PORT`, `ELASTICSEARCH_PORT` and `API_PORT` change host ports. Postgres, Redis and Elasticsearch are published on `127.0.0.1` only, so other machines on the network can't reach them.
 
 ## Tests
 
@@ -93,15 +94,15 @@ docker compose up -d db redis elasticsearch
 uv run pytest
 ```
 
-150 tests, mostly against real Postgres, Redis and Elasticsearch with the real embedding model, on the 15-product sample. They use their own database (`retail_test`), index (`products_test`) and Redis DB (15), so they never touch the dev catalog.
+169 tests, mostly against real Postgres, Redis and Elasticsearch with the real embedding model, on the 15-product sample. They use their own database (`retail_test`), index (`products_test`) and Redis DB (15), so they never touch the dev catalog.
 
 | Area | What's covered |
 |---|---|
 | API | pagination, lookup, 404, out-of-stock items, database changes visible through the API |
-| Loader | bad prices, negative stock, empty names, wrong types, unknown columns, duplicate IDs, all errors reported together, idempotent reloads, deletes of missing products, skip only while both stores still hold the catalog |
+| Loader | bad prices, negative stock, empty names, wrong types, unknown columns, duplicate IDs, all errors reported together, idempotent reloads, deletes of missing products, skip only while both stores still hold the catalog, full reload after a failed load, failed search updates repaired without losing the edit |
 | Database | `CHECK` constraint rejects a negative price even via direct SQL |
 | Caching | miss then hit, TTL, invalidation on write, 404s not cached, Redis down falls back to Postgres |
-| Updates | partial `PATCH`, 404, 422 for empty bodies, invalid values, read-only fields |
+| Updates | partial `PATCH`, 404, 422 for empty bodies, invalid values, values too large or small for the database columns, null bytes in IDs, read-only fields |
 | Auth | no key, wrong key (nothing changes), no key configured (unset or empty) all get 401; reads need no key |
 | Rate limiting | IPv4/IPv6 client keys, forged headers ignored, blocks after the limit with `Retry-After`, per-client counts, window reset, expiry, fails open when Redis is down |
 | Search | ranking, stemming, filters, `size` vs `total`, updates visible in search, 422 / 503 cases |
@@ -109,7 +110,7 @@ uv run pytest
 | Semantic and hybrid | synonyms, described needs, nonsense returns nothing, filters inside kNN, hybrid keeps both kinds of win, keyword still works without the model |
 | WANDS | conversion, category fallback, deterministic synthetic values, cached files reused, wrong hash rejected, graded labels, NDCG |
 | Rank fusion | agreement wins, rank not score, the effect of k, stable ties |
-| Assistant (fake model) | reply parsing, wrong prices and discount claims removed, unknown and out-of-stock products dropped, poor text rebuilt, copied example rejected, off-topic refused without calling the model, live database prices, 503 when the model fails, rate limit, never calls a real model |
+| Assistant (fake model) | reply parsing, prices and discount claims removed, full queue refused with 503, unknown and out-of-stock products dropped, poor text rebuilt, copied example rejected, off-topic refused without calling the model, live database prices, 503 when the model fails, rate limit, never calls a real model |
 | Configuration | `DATABASE_URL` required, bad URLs and pool sizes rejected |
 
 **CI** (GitHub Actions, `.github/workflows/`), three workflows that run in parallel:

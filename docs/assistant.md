@@ -26,12 +26,13 @@ question ─► off-topic check ─► hybrid search (in stock only, top 5) ─�
 3. **Generate.** A small open model (Qwen2.5-0.5B-Instruct, run in-process with `transformers`) gets the 5 products and returns JSON: an answer and the IDs it recommends.
 4. **Check in code.** The model is never trusted with facts:
    - IDs it wasn't shown are dropped.
-   - A sentence with a price that doesn't match Postgres is removed.
-   - Percentages, "on sale", "coupon code" and similar claims are removed (the store has no discounts).
+   - Any sentence that mentions a price is removed, even a real one: it could be another product's. Prices come only from the database.
+   - Percentages, "on sale", "half price", "free delivery" and similar claims are removed (the store has no discounts).
    - If the answer isn't a real sentence (too short, quotes raw IDs, or copies the example from the instructions), it's rebuilt from database fields.
    - Questions about discounts always start with "This store doesn't offer discounts or coupons."
    - If the reply isn't valid JSON, the top 3 retrieved products are shown instead of an error.
-5. **Response.** The answer, the recommended products with live price and stock, and which guardrails fired.
+5. **Limit the queue.** The local model answers one question at a time. Two questions may run or wait (`LLM_MAX_PENDING`); more get `503` with `Retry-After` at once. Without a limit, waiting questions would use up the API's worker threads and block product and search requests too.
+6. **Response.** The answer, the recommended products with live price and stock, and which guardrails fired.
 
 ## Results
 
@@ -47,6 +48,8 @@ question ─► off-topic check ─► hybrid search (in stock only, top 5) ─�
 |---|---|---|
 | Mac GPU (`LLM_DEVICE=mps`, API run natively) | 0.8 s | 1.6 s |
 | CPU inside Docker (the Compose default) | ~48 s | not measured |
+
+These results were measured before the price rule became stricter (it now removes every price the model writes, not only wrong ones) and have not been re-measured.
 
 **Guardrails fired:** answer rebuilt from the database 16 times, discount line added 4 times, a discount claim removed once.
 

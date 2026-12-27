@@ -14,7 +14,7 @@ A product search backend for an online store: a REST API over **43,000 real prod
 | Search latency (p50) | keyword 4 ms · hybrid 17 ms |
 | Shopping assistant, 24 test questions | **24 of 24**: in-stock picks, no invented discounts, off-topic refused · 0.8 s p50 on a Mac GPU |
 | Product lookup latency (p50) | **0.70 ms**, down from 1.42 ms after profiling |
-| Tests | 150, against real Postgres, Redis and Elasticsearch, run in CI |
+| Tests | 169, against real Postgres, Redis and Elasticsearch, run in CI |
 
 **Data:** [WANDS](https://github.com/wayfair/WANDS), Wayfair's public product search dataset (MIT): real furniture and home products, real queries, human relevance labels. WANDS has no prices or stock, so those are **synthetic** (fixed seed).
 
@@ -122,6 +122,7 @@ curl -X PATCH localhost:8000/products/W7465 \
 | `PATCH` (with the key) and `{"price": -5}` | `422` "Input should be greater than 0" |
 | `curl 'localhost:8000/search?q=%20'` | `422` `{"detail": "q must contain non-whitespace text"}` |
 | More than 60 searches (or 10 assistant questions) in a minute | `429` with a `Retry-After` header |
+| More than 2 assistant questions at once | `503` with a `Retry-After` header |
 
 ## How it works
 
@@ -170,7 +171,7 @@ Arrows follow the data: thick arrows are writes, numbered in order; thin arrows 
 - **Redis** caches single products and counts searches per client for the rate limit. If Redis is down, both are skipped and the API keeps working.
 - **Semantic search** uses a small local model (all-MiniLM-L6-v2): free, offline, no API key.
 - **Hybrid** merges the keyword and semantic rankings by position (reciprocal rank fusion).
-- **The assistant** retrieves in-stock products, lets a small local model pick 1–3, then checks the answer in code: unknown products dropped, wrong prices and discount claims removed, poor text rebuilt from database fields.
+- **The assistant** retrieves in-stock products, lets a small local model pick 1–3, then checks the answer in code: unknown products dropped, any price or discount claim the model writes removed, poor text rebuilt from database fields.
 
 ## Key decisions
 
@@ -193,7 +194,7 @@ Full reasoning for every choice: **[docs/decisions.md](docs/decisions.md)**.
 
 ```bash
 docker compose up -d db redis elasticsearch
-uv run pytest      # 150 tests, ~30 s
+uv run pytest      # 169 tests, ~30 s
 uv run pyright     # type check
 uv run ruff check && uv run ruff format --check   # lint and formatting
 ```

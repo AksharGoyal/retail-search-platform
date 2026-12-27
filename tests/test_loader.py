@@ -2,9 +2,21 @@ import csv
 
 import psycopg
 import pytest
+from elasticsearch import Elasticsearch
 
-from app.loader import already_loaded, catalog_key, delete_missing_rows, read_products, record_load, upsert_products
+from app.dependencies import get_search
+from app.loader import (
+    already_loaded,
+    catalog_key,
+    delete_missing_rows,
+    load,
+    read_products,
+    record_load,
+    upsert_products,
+)
+from app.main import app
 from app.models import Product
+from app.search import SearchError
 
 VALID = {
     "id": "T1",
@@ -125,3 +137,53 @@ def test_catalog_key_changes_with_file_contents(tmp_path, settings):
     second = catalog_key(write_csv(tmp_path, [{**VALID, "price": "10.99"}]), settings)
 
     assert first != second
+
+
+# --- Recovering from failures ---
+
+
+def db_price(conn, product_id):
+    return float(conn.execute("SELECT price FROM products WHERE id = %s", (product_id,)).fetchone()[0])
+
+
+def indexed_price(es, settings, product_id):
+    return es.get(index=settings.search_index, id=product_id)["_source"]["price"]
+
+
+@pytest.fixture
+def broken_es():
+    es = Elasticsearch("http://localhost:1", request_timeout=0.3, max_retries=0)
+    yield es
+    es.close()
+
+
+def test_catalog_is_reloaded_after_another_load_failed_halfway(tmp_path, db, settings, search_index, broken_es):
+    load(settings, settings.catalog_csv, search_index, force=True)
+    other = [{**p.model_dump(), "price": 1.11} for p in read_products(settings.catalog_csv)]
+    with pytest.raises(SearchError):
+        load(settings, write_csv(tmp_path, other), broken_es, force=False)
+    assert db_price(db, "P001") == 1.11
+
+    load(settings, settings.catalog_csv, search_index, force=False)
+
+    assert db_price(db, "P001") == 119.99
+    assert indexed_price(search_index, settings, "P001") == 119.99
+
+
+def test_failed_search_update_is_repaired_without_losing_the_edit(client, db, settings, search_index, broken_es):
+    load(settings, settings.catalog_csv, search_index, force=True)
+    app.dependency_overrides[get_search] = lambda: broken_es
+    assert client.patch("/products/P001", json={"price": 77.0}).status_code == 200
+    assert indexed_price(search_index, settings, "P001") == 119.99
+
+    load(settings, settings.catalog_csv, search_index, force=False)
+
+    assert db_price(db, "P001") == 77.0
+    assert indexed_price(search_index, settings, "P001") == 77.0
+    assert db.execute("SELECT count(*) FROM search_pending").fetchone()[0] == 0
+
+
+def test_load_without_search_does_not_count_as_a_search_load(settings):
+    no_search = settings.model_copy(update={"elasticsearch_url": None})
+
+    assert catalog_key(settings.catalog_csv, no_search) != catalog_key(settings.catalog_csv, settings)

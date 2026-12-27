@@ -8,6 +8,7 @@ from typing import LiteralString, cast
 
 import psycopg
 from elasticsearch import Elasticsearch
+from psycopg.rows import class_row
 from pydantic import ValidationError
 
 from app import search, wands
@@ -82,7 +83,8 @@ def delete_missing_rows(conn: psycopg.Connection, keep_ids: list[str]) -> list[s
 def catalog_key(path: Path, settings: Settings) -> str:
     """Identifies a load: the same file indexed the same way gives the same key."""
     model = settings.embedding_model if settings.semantic_search_enabled else "none"
-    return f"sha256={wands.sha256(path)};model={model};index={settings.search_index}"
+    index = settings.search_index if settings.elasticsearch_url is not None else "none"
+    return f"sha256={wands.sha256(path)};model={model};index={index}"
 
 
 def already_loaded(conn: psycopg.Connection, es: Elasticsearch | None, key: str, index: str) -> bool:
@@ -116,6 +118,10 @@ def sync_postgres(settings: Settings, products: list[Product]) -> tuple[int, lis
     with psycopg.connect(str(settings.database_url)) as conn:
         count = upsert_products(conn, products)
         removed = delete_missing_rows(conn, [p.id for p in products])
+        # Same transaction: from here until record_load, no catalog counts as loaded. The full re-index
+        # that follows also covers every pending product.
+        conn.execute("DELETE FROM catalog_state")
+        conn.execute("DELETE FROM search_pending")
     return count, removed
 
 
@@ -136,12 +142,35 @@ def sync_search(settings: Settings, es: Elasticsearch, products: list[Product]) 
     logger.info("indexed %d products into Elasticsearch with %s vectors, removed %d", indexed, model, stale)
 
 
+def repair_search(settings: Settings, conn: psycopg.Connection, es: Elasticsearch) -> int:
+    """Re-index products whose search update failed, using their current rows, so price edits are kept."""
+    # Read before the products: an update that fails while this runs gets a later mark and stays pending.
+    row = conn.execute("SELECT max(marked_at) FROM search_pending").fetchone()
+    if row is None or row[0] is None:
+        return 0
+    with conn.cursor(row_factory=class_row(Product)) as cur:
+        cur.execute(
+            "SELECT id, name, description, category, brand, price, stock"
+            " FROM products JOIN search_pending ON product_id = id WHERE marked_at <= %s",
+            row,
+        )
+        products = cur.fetchall()
+    embedder = (
+        load_embedder(settings.embedding_model, settings.embedding_device) if settings.semantic_search_enabled else None
+    )
+    count = search.index_products(es, settings.search_index, products, embedder, refresh=True)
+    conn.execute("DELETE FROM search_pending WHERE marked_at <= %s", row)
+    return count
+
+
 def load(settings: Settings, path: Path, es: Elasticsearch | None, force: bool) -> None:
     key = catalog_key(path, settings)
     with psycopg.connect(str(settings.database_url), autocommit=True) as conn:
         apply_schema(conn)
         if not force and already_loaded(conn, es, key, settings.search_index):
             logger.info("%s already loaded, skipping (use --force to reload)", path.name)
+            if es is not None and (repaired := repair_search(settings, conn, es)):
+                logger.info("re-indexed %d products whose search update had failed", repaired)
             return
 
     started = time.perf_counter()

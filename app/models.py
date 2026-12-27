@@ -1,23 +1,31 @@
+from typing import Annotated
+
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+# Limits match the columns in sql/schema.sql, so a bad value is a clear 422 here and not a database error.
+Price = Annotated[float, Field(ge=0.01, le=99_999_999.99)]
+Stock = Annotated[int, Field(ge=0, le=2_147_483_647)]
+# Postgres text can't hold a null byte.
+ProductId = Annotated[str, Field(min_length=1, pattern=r"^[^\x00]+$")]
 
 
 class Product(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    id: str = Field(min_length=1)
+    id: ProductId
     name: str = Field(min_length=1)
     description: str
     category: str
     brand: str
-    price: float = Field(gt=0)
-    stock: int = Field(ge=0)
+    price: Price
+    stock: Stock
 
 
 class ProductUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    price: float | None = Field(default=None, gt=0)
-    stock: int | None = Field(default=None, ge=0)
+    price: Price | None = None
+    stock: Stock | None = None
 
     @model_validator(mode="after")
     def require_a_field(self) -> "ProductUpdate":

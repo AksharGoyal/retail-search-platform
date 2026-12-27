@@ -13,8 +13,32 @@ class LLMError(Exception):
     """The model was unreachable, timed out, or returned something unusable."""
 
 
+class LLMBusyError(LLMError):
+    """Too many questions are already waiting for the model."""
+
+
 class LLM(Protocol):
     def complete(self, messages: list[dict[str, str]]) -> str: ...
+
+
+class BoundedLLM:
+    """Refuses new questions at once when `max_pending` are already running or waiting.
+
+    Each waiting question holds one of the API's worker threads, so an unlimited queue for a slow model
+    would leave none for product and search requests.
+    """
+
+    def __init__(self, inner: LLM, max_pending: int) -> None:
+        self.inner = inner
+        self._slots = threading.BoundedSemaphore(max_pending)
+
+    def complete(self, messages: list[dict[str, str]]) -> str:
+        if not self._slots.acquire(blocking=False):
+            raise LLMBusyError("too many questions are waiting for the model")
+        try:
+            return self.inner.complete(messages)
+        finally:
+            self._slots.release()
 
 
 class OpenAICompatibleLLM:
@@ -97,11 +121,13 @@ LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
 def create_llm(settings: Settings) -> LLM | None:
     """None means "not configured": no URL, or a remote URL without an API key (every call would fail)."""
     if settings.llm_provider == "local":
-        return LocalLLM(settings.llm_local_model, settings.llm_device, settings.llm_max_new_tokens)
+        local = LocalLLM(settings.llm_local_model, settings.llm_device, settings.llm_max_new_tokens)
+        return BoundedLLM(local, settings.llm_max_pending)
     url = settings.llm_base_url
     if url is None:
         return None
     key = settings.llm_api_key.get_secret_value() if settings.llm_api_key else ""
     if not key and url.host not in LOCAL_HOSTS:
         return None
-    return OpenAICompatibleLLM(str(url), settings.llm_model, settings.llm_timeout_seconds, key or None)
+    remote = OpenAICompatibleLLM(str(url), settings.llm_model, settings.llm_timeout_seconds, key or None)
+    return BoundedLLM(remote, settings.llm_max_pending)
