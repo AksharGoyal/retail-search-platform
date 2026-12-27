@@ -60,7 +60,8 @@ def update_product(
 ) -> Product:
     if (product := repository.update_product(pool, product_id, update)) is None:
         raise not_found(product_id)
-    # Invalidate only after the database commit, so the next read can't re-cache old data.
+    # Delete after the commit: deleting first would let a read re-cache the old row.
+    # A read already in flight can still do so; the TTL bounds that.
     cache.delete([product_id])
     if es is not None:
         try:
